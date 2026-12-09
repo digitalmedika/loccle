@@ -78,7 +78,9 @@ dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← 
 ### Tahap 6 — Core (stateful) — sedang dikerjakan
 - [x] Host tool opt-in `read_files`: pembacaan teks per rentang baris dan gambar
       (PNG, JPEG, GIF, WebP) sebagai input multimodal untuk model yang mendukungnya.
-- [ ] Host tools lainnya: tulis file, shell, search, web fetch.
+- [x] Host tool opt-in `search_codebase`: batch regex dengan hasil per query, lokasi, dan konteks baris.
+- [x] Host tool opt-in `run_commands`: batch shell non-interaktif di cwd, hasil per perintah, tanpa retry.
+- [ ] Host tools lainnya: tulis file, web fetch.
 - [x] Simpan/muat transcript sesi lokal dan pulihkan ke `Agent` melalui `core`.
 - [x] Compaction per request mengacu pada `cline/sdk/packages/core/src/extensions/context`:
       strategi basic mempertahankan prompt dan merangkum aktivitas yang dibuang;

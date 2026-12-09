@@ -23,9 +23,14 @@ use std::{fs, io, path::Path};
 
 mod agentic;
 mod basic;
+mod command_capture;
+mod run_commands;
+pub use run_commands::run_commands_tool;
 mod merge;
 mod read_file;
 mod read_image;
+mod search;
+pub use search::search_codebase_tool;
 mod session;
 #[cfg(test)]
 mod session_fixture_tests;
