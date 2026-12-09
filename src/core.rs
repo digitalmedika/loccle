@@ -1,4 +1,21 @@
 //! Stateful services that are independent of the model provider.
+//!
+//! Register the local reader explicitly. For a vision-capable model, enable
+//! image input through tool-context metadata (off by default):
+//! ```
+//! use sontoloyo::{AgentConfig, core::read_files_tool};
+//! let config = AgentConfig {
+//!     cwd: Some(std::env::current_dir().unwrap()),
+//!     tools: vec![read_files_tool().arced()],
+//!     tool_context_metadata: Some(serde_json::Map::from_iter([
+//!         ("modelSupportsImages".into(), true.into()),
+//!     ])),
+//!     ..Default::default()
+//! };
+//! ```
+//! Example tool input: `{"files":[{"path":"src/lib.rs","start_line":1,"end_line":20},{"path":"diagram.png"}]}`.
+//! Successful image reads put the file bytes in the transcript and send them
+//! to the configured model, so only enable this tool for appropriate workspaces.
 
 use crate::{Agent, AgentMessage};
 use serde::{Deserialize, Serialize};
@@ -7,11 +24,14 @@ use std::{fs, io, path::Path};
 mod agentic;
 mod basic;
 mod merge;
+mod read_file;
+mod read_image;
 mod session;
 #[cfg(test)]
 mod session_fixture_tests;
 pub use agentic::agentic_compaction;
 pub use basic::{auto_basic_compaction, basic_compaction};
+pub use read_file::read_files_tool;
 pub use session::persisted_compaction;
 
 /// Alternative, non-Cline policy. Build an opt-in request projection for `AgentConfig::prepare_turn`.

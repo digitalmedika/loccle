@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+base64 = "0.23.1"
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["non-fips"] }
 async-stream = "0.3.6"
 async-trait = "0.1.92"

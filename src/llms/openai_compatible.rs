@@ -181,8 +181,17 @@ pub(crate) fn build_chat_completions_body(model_id: &str, request: &AgentModelRe
     if let Some(system) = request.system_prompt.as_deref().filter(|s| !s.is_empty()) {
         messages.push(json!({ "role": "system", "content": system }));
     }
+    // Chat Completions accepts images on user messages, not tool messages.
+    // Keep all replies to a parallel batch adjacent before attaching its images.
+    let mut images = Vec::new();
     for message in &request.messages {
-        encode_message(message, &mut messages);
+        if message.role != AgentMessageRole::Tool && !images.is_empty() {
+            messages.push(json!({"role":"user", "content": std::mem::take(&mut images)}));
+        }
+        encode_message(message, &mut messages, &mut images);
+    }
+    if !images.is_empty() {
+        messages.push(json!({"role":"user", "content": images}));
     }
 
     let mut body = Map::new();
@@ -213,13 +222,13 @@ pub(crate) fn build_chat_completions_body(model_id: &str, request: &AgentModelRe
     Value::Object(body)
 }
 
-fn encode_message(message: &AgentMessage, out: &mut Vec<Value>) {
+fn encode_message(message: &AgentMessage, out: &mut Vec<Value>, images: &mut Vec<Value>) {
     match message.role {
         AgentMessageRole::User => {
             let text = message.text();
             out.push(json!({ "role": "user", "content": text }));
             // Any tool results attached to a user message are still sent with role `tool`.
-            encode_tool_results(message, out);
+            encode_tool_results(message, out, images);
         }
         AgentMessageRole::Assistant => {
             let text = message.text();
@@ -263,14 +272,47 @@ fn encode_message(message: &AgentMessage, out: &mut Vec<Value>) {
             }
             out.push(Value::Object(obj));
         }
-        AgentMessageRole::Tool => encode_tool_results(message, out),
+        AgentMessageRole::Tool => encode_tool_results(message, out, images),
     }
 }
 
-fn encode_tool_results(message: &AgentMessage, out: &mut Vec<Value>) {
+fn encode_tool_results(message: &AgentMessage, out: &mut Vec<Value>, images: &mut Vec<Value>) {
     for res in message.tool_results() {
         let content = match &res.output {
             Value::String(s) => s.clone(),
+            Value::Array(rows) if res.tool_name == "read_files" && res.is_error != Some(true) => {
+                let mut rows = rows.clone();
+                for row in &mut rows {
+                    if row.get("success") != Some(&Value::Bool(true)) {
+                        continue;
+                    }
+                    let query = row["query"].as_str().unwrap_or("image").to_owned();
+                    let Some(parts) = row.get_mut("result").and_then(Value::as_array_mut) else {
+                        continue;
+                    };
+                    for part in parts {
+                        if part["type"] != "image" {
+                            continue;
+                        }
+                        let (Some(mime), Some(data)) =
+                            (part["mediaType"].as_str(), part["data"].as_str())
+                        else {
+                            continue;
+                        };
+                        if !matches!(
+                            mime,
+                            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                        ) {
+                            continue;
+                        }
+                        images.push(json!({"type":"text", "text":format!("Image from {} ({query})", res.tool_call_id)}));
+                        images.push(json!({"type":"image_url", "image_url":{"url":format!("data:{mime};base64,{data}")}}));
+                        *part =
+                            json!({"type":"text", "text":"(see following user message for image)"});
+                    }
+                }
+                Value::Array(rows).to_string()
+            }
             other => other.to_string(),
         };
         out.push(json!({
@@ -430,6 +472,46 @@ fn error_finish_full(
 mod tests {
     use super::*;
     use crate::types::{AgentMessagePart, AgentToolDefinition, AgentToolResultPart};
+
+    #[test]
+    fn parallel_replies_stay_together_before_their_images() {
+        let reply = |id: &str, name: &str, output| {
+            AgentMessage::tool_result(AgentToolResultPart {
+                tool_call_id: id.into(),
+                tool_name: name.into(),
+                output,
+                is_error: None,
+            })
+        };
+        let read = reply(
+            "a",
+            "read_files",
+            json!([{"query":"a.png", "success":true, "result":[
+                {"type":"image", "mediaType":"image/png", "data":"AQID"}
+            ]}]),
+        );
+        let request = AgentModelRequest {
+            system_prompt: None,
+            tools: vec![],
+            options: Map::new(),
+            messages: vec![
+                read,
+                reply("b", "other", json!("ok")),
+                AgentMessage::user("next"),
+            ],
+        };
+        let body = build_chat_completions_body("vision", &request);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["tool_call_id"], "a");
+        assert!(!messages[0]["content"].as_str().unwrap().contains("AQID"));
+        assert_eq!(messages[1]["tool_call_id"], "b");
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(
+            messages[2]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AQID"
+        );
+        assert_eq!(messages[3]["content"], "next");
+    }
 
     #[test]
     fn builds_body_with_system_tools_and_history() {

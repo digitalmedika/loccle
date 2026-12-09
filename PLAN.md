@@ -76,7 +76,9 @@ dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← 
 - Katalog model (`ModelInfo`: context window, harga, kapabilitas) & perhitungan biaya.
 
 ### Tahap 6 — Core (stateful) — sedang dikerjakan
-- Default host tools: baca/tulis file, shell, search, web fetch.
+- [x] Host tool opt-in `read_files`: pembacaan teks per rentang baris dan gambar
+      (PNG, JPEG, GIF, WebP) sebagai input multimodal untuk model yang mendukungnya.
+- [ ] Host tools lainnya: tulis file, shell, search, web fetch.
 - [x] Simpan/muat transcript sesi lokal dan pulihkan ke `Agent` melalui `core`.
 - [x] Compaction per request mengacu pada `cline/sdk/packages/core/src/extensions/context`:
       strategi basic mempertahankan prompt dan merangkum aktivitas yang dibuang;

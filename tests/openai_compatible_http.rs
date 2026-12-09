@@ -355,3 +355,82 @@ async fn recovers_from_http_400_context_length_exceeded_via_prepare_turn() {
     let body2 = extract_json_body(&reqs[1]);
     assert_eq!(body2["messages"][0]["content"], "short");
 }
+
+#[tokio::test]
+async fn read_files_sends_text_and_a_separate_user_image_over_http() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::fs;
+
+    // A single-pixel GIF; check the exact bytes on the wire.
+    const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    let dir = std::env::temp_dir().join(format!("sontoloyo-http-read-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("notes.txt"), "first\nselected\nlast\n").unwrap();
+    fs::write(dir.join("pixel.gif"), STANDARD.decode(GIF).unwrap()).unwrap();
+
+    let args =
+        json!({"files":[{"path":"notes.txt","start_line":2,"end_line":2},{"path":"pixel.gif"}]});
+    let delta = json!({"choices":[{"delta":{"role":"assistant","tool_calls":[{
+        "index":0,"id":"call_read","type":"function","function":{"name":"read_files","arguments":args.to_string()}
+    }]}}]});
+    let (base_url, captured) = serve_sequence(vec![
+        (
+            "200 OK",
+            "text/event-stream",
+            sse(&[
+                &delta.to_string(),
+                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+                "[DONE]",
+            ]),
+        ),
+        (
+            "200 OK",
+            "text/event-stream",
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]}"#,
+                "[DONE]",
+            ]),
+        ),
+    ])
+    .await;
+    let mut agent = Agent::new(AgentConfig {
+        provider_id: "openai-compatible".into(),
+        model_id: "test-model".into(),
+        api_key: Some("sk-test".into()),
+        base_url: Some(base_url),
+        cwd: Some(dir.clone()),
+        tools: vec![sontoloyo::core::read_files_tool().arced()],
+        tool_context_metadata: Some(
+            [("modelSupportsImages".into(), json!(true))]
+                .into_iter()
+                .collect(),
+        ),
+        ..Default::default()
+    })
+    .unwrap();
+    let result = agent.run("Read the notes and image.").await;
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(
+        result.status,
+        AgentRunStatus::Completed,
+        "{:?}",
+        result.error
+    );
+    assert_eq!(result.output_text, "Done");
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let body = extract_json_body(&requests[1]);
+    let msgs = body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 4);
+    assert_eq!(msgs[2]["role"], "tool");
+    assert_eq!(msgs[2]["tool_call_id"], "call_read");
+    let content = msgs[2]["content"].as_str().unwrap();
+    assert!(!content.contains(GIF));
+    let rows: Value = serde_json::from_str(content).unwrap();
+    assert_eq!(rows[0]["result"], "2 | selected");
+    assert_eq!(rows[1]["success"], true);
+    assert_eq!(msgs[3]["role"], "user");
+    assert!(msgs[3]["content"].as_array().unwrap().contains(
+        &json!({"type":"image_url","image_url":{"url":format!("data:image/gif;base64,{GIF}")}})
+    ));
+}
