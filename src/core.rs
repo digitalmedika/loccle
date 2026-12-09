@@ -4,6 +4,49 @@ use crate::{Agent, AgentMessage};
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
 
+mod agentic;
+mod basic;
+mod merge;
+pub use agentic::agentic_compaction;
+pub use basic::{auto_basic_compaction, basic_compaction};
+
+/// Alternative, non-Cline policy. Build an opt-in request projection for `AgentConfig::prepare_turn`.
+/// Keep the latest `keep_turns` user messages (at least one) and everything
+/// following the oldest retained user. On overflow keep only the latest turn.
+/// This is a sliding window, not a token budget or a summary: a single large
+/// turn may still exceed the provider limit. The stored transcript is untouched.
+///
+/// ```
+/// use sontoloyo::{AgentConfig, core::sliding_window_compaction};
+/// let config = AgentConfig {
+///     prepare_turn: Some(sliding_window_compaction(8)),
+///     ..Default::default()
+/// };
+/// ```
+pub fn sliding_window_compaction(keep_turns: usize) -> crate::PrepareTurnHandler {
+    crate::prepare_turn_handler(move |ctx| async move {
+        let keep = if ctx.overflow_recovery {
+            1
+        } else {
+            keep_turns.max(1)
+        };
+        compact_window(ctx.messages, keep).map(|messages| crate::AgentPrepareTurnResult {
+            messages: Some(messages),
+            system_prompt: None,
+        })
+    })
+}
+
+fn compact_window(mut messages: Vec<AgentMessage>, keep: usize) -> Option<Vec<AgentMessage>> {
+    let (start, _) = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, m)| m.role == crate::AgentMessageRole::User)
+        .nth(keep - 1)?;
+    (start > 0).then(|| messages.split_off(start))
+}
+
 #[derive(Serialize, Deserialize)]
 struct Transcript {
     version: u32,
@@ -57,6 +100,23 @@ pub fn restore_transcript(agent: &mut Agent, path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_keeps_whole_recent_exchanges() {
+        use crate::AgentMessageRole::{Assistant, Tool};
+        let messages = vec![
+            AgentMessage::user("old"),
+            AgentMessage::new(Assistant, vec![]),
+            AgentMessage::new(Tool, vec![]),
+            AgentMessage::user("recent"),
+            AgentMessage::new(Assistant, vec![]),
+            AgentMessage::new(Tool, vec![]),
+            AgentMessage::user("latest"),
+        ];
+        assert!(compact_window(messages.clone(), 3).is_none());
+        assert_eq!(compact_window(messages.clone(), 2).unwrap(), messages[3..]);
+        assert_eq!(compact_window(messages.clone(), 1).unwrap(), messages[6..]);
+    }
     #[test]
     fn transcript_round_trip_and_version_check() {
         let path = std::env::temp_dir().join(crate::types::create_uid("session-test"));

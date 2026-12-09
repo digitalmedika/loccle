@@ -78,7 +78,12 @@ dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← 
 ### Tahap 6 — Core (stateful) — sedang dikerjakan
 - Default host tools: baca/tulis file, shell, search, web fetch.
 - [x] Simpan/muat transcript sesi lokal dan pulihkan ke `Agent` melalui `core`.
-- [ ] Compaction konteks.
+- [x] Compaction per request mengacu pada `cline/sdk/packages/core/src/extensions/context`:
+      strategi basic mempertahankan prompt dan merangkum aktivitas yang dibuang;
+      strategi agentic memakai model peringkas. `auto_basic_compaction` memperhitungkan
+      batas input, system prompt, schema tool, dan usage sebelumnya. Sliding window hanya alternatif.
+- [ ] Paritas session Cline: simpan hasil compaction untuk digunakan kembali lintas request,
+      dan uji proyeksi dengan fixture session Cline. Saat ini transcript asli tetap utuh.
 - Sub-agent / spawn, MCP.
 
 ### Tahap 7 — Packaging
