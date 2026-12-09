@@ -4,8 +4,8 @@ use thiserror::Error;
 /// melainkan dilaporkan lewat `AgentRunResult { status: Failed, error, .. }`.
 #[derive(Debug, Error)]
 pub enum AgentError {
-    #[error("konfigurasi tidak valid: {0}")]
+    #[error("invalid configuration: {0}")]
     InvalidConfig(String),
-    #[error("provider tidak dikenal: '{0}'")]
+    #[error("unknown provider: '{0}'")]
     UnknownProvider(String),
 }

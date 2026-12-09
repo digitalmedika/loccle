@@ -1,15 +1,36 @@
 //! Kontrak tipe dasar agent runtime (padanan `@cline/shared/src/agent.ts`).
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 // =============================================================================
 // Message parts
 // =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolCallPart {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub input: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolResultPart {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub output: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -21,26 +42,43 @@ pub enum AgentMessagePart {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         redacted: Option<bool>,
-    },
-    #[serde(rename_all = "camelCase")]
-    ToolCall {
-        tool_call_id: String,
-        tool_name: String,
-        input: Value,
-    },
-    #[serde(rename_all = "camelCase")]
-    ToolResult {
-        tool_call_id: String,
-        tool_name: String,
-        output: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        is_error: Option<bool>,
+        metadata: Option<Value>,
     },
+    ToolCall(AgentToolCallPart),
+    ToolResult(AgentToolResultPart),
 }
 
 impl AgentMessagePart {
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text { text: text.into() }
+    }
+
+    pub fn tool_call(
+        tool_call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        input: Value,
+    ) -> Self {
+        Self::ToolCall(AgentToolCallPart {
+            tool_call_id: tool_call_id.into(),
+            tool_name: tool_name.into(),
+            input,
+            metadata: None,
+        })
+    }
+
+    pub fn tool_result(
+        tool_call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        output: Value,
+        is_error: Option<bool>,
+    ) -> Self {
+        Self::ToolResult(AgentToolResultPart {
+            tool_call_id: tool_call_id.into(),
+            tool_name: tool_name.into(),
+            output,
+            is_error,
+        })
     }
 }
 
@@ -83,6 +121,42 @@ impl AgentUsage {
             *self.total_cost.get_or_insert(0.0) += c;
         }
     }
+
+    /// Selisih usage antara sebelum dan sesudah satu panggilan model (untuk `message.metrics`).
+    pub fn delta_since(&self, start: &AgentUsage) -> Option<AgentUsage> {
+        let input_tokens = self.input_tokens.saturating_sub(start.input_tokens);
+        let output_tokens = self.output_tokens.saturating_sub(start.output_tokens);
+        let cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_sub(start.cache_read_tokens);
+        let cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_sub(start.cache_write_tokens);
+        let reasoning = self
+            .reasoning_token_count
+            .unwrap_or(0)
+            .saturating_sub(start.reasoning_token_count.unwrap_or(0));
+        let cost = (self.total_cost.unwrap_or(0.0) - start.total_cost.unwrap_or(0.0)).max(0.0);
+
+        if input_tokens == 0
+            && output_tokens == 0
+            && cache_read_tokens == 0
+            && cache_write_tokens == 0
+            && reasoning == 0
+            && cost == 0.0
+        {
+            return None;
+        }
+
+        Some(AgentUsage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_token_count: (reasoning > 0).then_some(reasoning),
+            total_cost: (cost > 0.0).then_some(cost),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -100,7 +174,11 @@ pub struct AgentMessage {
     /// Unix epoch dalam milidetik.
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_info: Option<ModelInfoRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<AgentUsage>,
 }
 
 impl AgentMessage {
@@ -110,12 +188,33 @@ impl AgentMessage {
             role,
             content,
             created_at: now_millis(),
+            metadata: None,
             model_info: None,
+            metrics: None,
         }
+    }
+
+    pub fn with_metadata(
+        role: AgentMessageRole,
+        content: Vec<AgentMessagePart>,
+        metadata: Map<String, Value>,
+    ) -> Self {
+        let mut msg = Self::new(role, content);
+        if !metadata.is_empty() {
+            msg.metadata = Some(metadata);
+        }
+        msg
     }
 
     pub fn user(text: impl Into<String>) -> Self {
         Self::new(AgentMessageRole::User, vec![AgentMessagePart::text(text)])
+    }
+
+    pub fn tool_result(part: AgentToolResultPart) -> Self {
+        Self::new(
+            AgentMessageRole::Tool,
+            vec![AgentMessagePart::ToolResult(part)],
+        )
     }
 
     /// Gabungan semua part teks dalam pesan.
@@ -130,10 +229,32 @@ impl AgentMessage {
             .join("")
     }
 
-    pub fn tool_calls(&self) -> impl Iterator<Item = &AgentMessagePart> {
+    /// Gabungan semua part reasoning (yang tidak di-redact) dalam pesan.
+    pub fn reasoning_text(&self) -> String {
         self.content
             .iter()
-            .filter(|p| matches!(p, AgentMessagePart::ToolCall { .. }))
+            .filter_map(|p| match p {
+                AgentMessagePart::Reasoning { text, redacted, .. } if redacted != &Some(true) => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    pub fn tool_calls(&self) -> impl Iterator<Item = &AgentToolCallPart> {
+        self.content.iter().filter_map(|p| match p {
+            AgentMessagePart::ToolCall(call) => Some(call),
+            _ => None,
+        })
+    }
+
+    pub fn tool_results(&self) -> impl Iterator<Item = &AgentToolResultPart> {
+        self.content.iter().filter_map(|p| match p {
+            AgentMessagePart::ToolResult(res) => Some(res),
+            _ => None,
+        })
     }
 }
 
@@ -197,17 +318,43 @@ pub enum AgentRunStatus {
 #[derive(Debug, Clone)]
 pub struct AgentRuntimeStateSnapshot {
     pub agent_id: String,
+    pub conversation_id: Option<String>,
     pub run_id: Option<String>,
     pub status: AgentRunStatus,
     pub iteration: u32,
     pub messages: Vec<AgentMessage>,
+    pub pending_tool_calls: Vec<String>,
     pub usage: AgentUsage,
     pub last_error: Option<String>,
+    pub last_error_class: Option<ProviderErrorClass>,
 }
 
 // =============================================================================
-// Tools (definisi saja; eksekusi tool masuk Tahap 2)
+// Tools & Completion Policy
 // =============================================================================
+
+/// Mode eksekusi tool: berurutan atau paralel untuk panggilan bersebelahan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolExecutionMode {
+    #[default]
+    Sequential,
+    Parallel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolResultPolicy {
+    CacheOversized,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolLifecycle {
+    /// Bila `true`, keberhasilan pemanggilan tool ini langsung menyelesaikan run.
+    #[serde(default)]
+    pub completes_run: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -215,6 +362,68 @@ pub struct AgentToolDefinition {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_policy: Option<ToolResultPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<AgentToolLifecycle>,
+}
+
+impl AgentToolDefinition {
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_schema,
+            result_policy: None,
+            lifecycle: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentToolResult<T = Value> {
+    pub output: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_error: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Map<String, Value>>,
+}
+
+/// Callback guard penyelesaian run ketika model berhenti tanpa tool call.
+/// Mengembalikan `Some(reminder)` jika run belum boleh selesai.
+pub type CompletionGuard = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// Kebijakan penyelesaian run (padanan `AgentRuntimeConfig::completionPolicy` di cline).
+#[derive(Clone, Default)]
+pub struct CompletionPolicy {
+    /// Wajibkan model memanggil salah satu tool dengan `lifecycle.completes_run = true`.
+    pub require_completion_tool: bool,
+    /// Guard tambahan saat model menghasilkan turn tanpa tool call.
+    pub completion_guard: Option<CompletionGuard>,
+}
+
+impl CompletionPolicy {
+    pub fn require_tool() -> Self {
+        Self {
+            require_completion_tool: true,
+            completion_guard: None,
+        }
+    }
+
+    pub fn with_guard<F>(guard: F) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        Self {
+            require_completion_tool: false,
+            completion_guard: Some(Arc::new(guard)),
+        }
+    }
 }
 
 // =============================================================================
@@ -227,7 +436,7 @@ pub struct AgentModelRequest {
     pub messages: Vec<AgentMessage>,
     pub tools: Vec<AgentToolDefinition>,
     /// Opsi tambahan yang di-merge ke body request (mis. `temperature`).
-    pub options: serde_json::Map<String, Value>,
+    pub options: Map<String, Value>,
 }
 
 /// Alasan model berhenti menghasilkan output.
@@ -266,6 +475,8 @@ pub enum AgentModelEvent {
         tool_call_id: Option<String>,
         tool_name: Option<String>,
         input_text: Option<String>,
+        input: Option<Value>,
+        metadata: Option<Value>,
     },
     Usage {
         usage: AgentUsage,
@@ -293,42 +504,95 @@ pub trait AgentModel: Send + Sync {
 pub enum AgentEvent {
     RunStarted {
         run_id: String,
+        snapshot: AgentRuntimeStateSnapshot,
     },
     MessageAdded {
         message: AgentMessage,
+        snapshot: AgentRuntimeStateSnapshot,
     },
     TurnStarted {
         iteration: u32,
+        snapshot: AgentRuntimeStateSnapshot,
     },
     AssistantTextDelta {
         iteration: u32,
         text: String,
         accumulated_text: String,
+        snapshot: AgentRuntimeStateSnapshot,
     },
     AssistantReasoningDelta {
         iteration: u32,
         text: String,
         accumulated_text: String,
+        snapshot: AgentRuntimeStateSnapshot,
     },
     AssistantMessage {
         iteration: u32,
         message: AgentMessage,
         finish_reason: AgentModelFinishReason,
+        snapshot: AgentRuntimeStateSnapshot,
+    },
+    /// Sinyal progres saat model men-stream argumen tool call (dibatasi maks. 1x/detik).
+    ToolCallDelta {
+        iteration: u32,
+        snapshot: AgentRuntimeStateSnapshot,
+    },
+    ToolStarted {
+        iteration: u32,
+        tool_call: AgentToolCallPart,
+        snapshot: AgentRuntimeStateSnapshot,
+    },
+    ToolUpdated {
+        iteration: u32,
+        tool_call: AgentToolCallPart,
+        update: Value,
+        snapshot: AgentRuntimeStateSnapshot,
+    },
+    ToolFinished {
+        iteration: u32,
+        tool_call: AgentToolCallPart,
+        message: AgentMessage,
+        snapshot: AgentRuntimeStateSnapshot,
     },
     UsageUpdated {
         usage: AgentUsage,
+        snapshot: AgentRuntimeStateSnapshot,
     },
     TurnFinished {
         iteration: u32,
         tool_call_count: usize,
+        snapshot: AgentRuntimeStateSnapshot,
     },
     RunFinished {
         result: AgentRunResult,
+        snapshot: AgentRuntimeStateSnapshot,
     },
     RunFailed {
         error: String,
         error_class: Option<ProviderErrorClass>,
+        snapshot: AgentRuntimeStateSnapshot,
     },
+}
+
+impl AgentEvent {
+    pub fn snapshot(&self) -> &AgentRuntimeStateSnapshot {
+        match self {
+            Self::RunStarted { snapshot, .. }
+            | Self::MessageAdded { snapshot, .. }
+            | Self::TurnStarted { snapshot, .. }
+            | Self::AssistantTextDelta { snapshot, .. }
+            | Self::AssistantReasoningDelta { snapshot, .. }
+            | Self::AssistantMessage { snapshot, .. }
+            | Self::ToolCallDelta { snapshot, .. }
+            | Self::ToolStarted { snapshot, .. }
+            | Self::ToolUpdated { snapshot, .. }
+            | Self::ToolFinished { snapshot, .. }
+            | Self::UsageUpdated { snapshot, .. }
+            | Self::TurnFinished { snapshot, .. }
+            | Self::RunFinished { snapshot, .. }
+            | Self::RunFailed { snapshot, .. } => snapshot,
+        }
+    }
 }
 
 // =============================================================================

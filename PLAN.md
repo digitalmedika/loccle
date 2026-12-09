@@ -35,12 +35,18 @@ dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← 
       run-finished, run-failed.
 - [x] Contoh `examples/simple.rs` dan unit test (mock model + parser SSE).
 
-### Tahap 2 — Tools
-- `AgentTool` trait (`name`, `description`, `input_schema`, `execute(input, ctx)`).
-- Loop tool: eksekusi tool call, pesan `tool` berisi `tool-result`, lanjut iterasi.
-- `max_iterations`, eksekusi `sequential`/`parallel`, `timeout`, error tool.
-- Event `tool-started`, `tool-updated`, `tool-finished`, `tool-call-delta`.
-- `lifecycle.completes_run` + `completion_policy`.
+### Tahap 2 — Tools ✅ selesai
+- [x] `AgentTool` trait + builder bertipe kuat `create_tool` / `try_create_tool`
+      (`name`, `description`, `input_schema`, `execute(input, ctx)`), termasuk normalisasi
+      schema & normalisasi argumen JSON double-encoded sesuai schema.
+- [x] Loop tool: eksekusi tool call, pesan `tool` berisi `tool-result`, lanjut iterasi,
+      `success_context` (`<hook_context source="ToolSuccess">`), dan per-turn `metrics`.
+- [x] `max_iterations`, eksekusi `Sequential`/`Parallel` (dengan sequential barrier antar
+      grup paralel), `timeout`, serta pemulihan error tool / JSON argumen tidak valid.
+- [x] Event `ToolCallDelta` (throttled 1x/detik), `ToolStarted`, `ToolUpdated`, `ToolFinished`,
+      serta `snapshot` pada setiap `AgentEvent`.
+- [x] `lifecycle.completes_run` + `CompletionPolicy` (`require_completion_tool` & `completion_guard`).
+- [x] Contoh `examples/tools.rs` + unit & integration test HTTP SSE multi-turn.
 
 ### Tahap 3 — Hooks & Plugins
 - `AgentRuntimeHooks`: `before_run`, `after_run`, `before_model`, `after_model`,

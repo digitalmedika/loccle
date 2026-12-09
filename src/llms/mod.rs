@@ -33,7 +33,7 @@ pub const SUPPORTED_PROVIDERS: &[&str] = &["openai-compatible", "openai"];
 pub fn create_model(config: ProviderConfig) -> Result<Arc<dyn AgentModel>, AgentError> {
     let model_id = config.model_id.trim().to_string();
     if model_id.is_empty() {
-        return Err(AgentError::InvalidConfig("modelId wajib diisi".into()));
+        return Err(AgentError::InvalidConfig("modelId is required".into()));
     }
     match config.provider_id.trim() {
         "openai-compatible" => {
@@ -42,7 +42,7 @@ pub fn create_model(config: ProviderConfig) -> Result<Arc<dyn AgentModel>, Agent
                 .filter(|u| !u.trim().is_empty())
                 .ok_or_else(|| {
                     AgentError::InvalidConfig(
-                        "baseUrl wajib diisi untuk provider openai-compatible".into(),
+                        "baseUrl is required for the openai-compatible provider".into(),
                     )
                 })?;
             Ok(Arc::new(OpenAICompatibleModel::new(

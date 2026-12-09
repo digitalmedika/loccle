@@ -1,57 +1,66 @@
 //! Uji end-to-end: Agent → provider openai-compatible → server HTTP lokal (SSE palsu).
 
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-use sontoloyo::{Agent, AgentConfig, AgentEvent, AgentRunStatus, ProviderErrorClass};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sontoloyo::{Agent, AgentConfig, AgentEvent, AgentRunStatus, ProviderErrorClass, create_tool};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Jalankan server satu-koneksi yang membalas `status` + `body`, dan
-/// kembalikan (base_url, request mentah yang diterima).
-async fn serve_once(
-    status: &'static str,
-    content_type: &'static str,
-    body: String,
-) -> (String, Arc<Mutex<String>>) {
+/// Jalankan server yang melayani `responses.len()` request berurutan pada satu port,
+/// dan kembalikan `(base_url, daftar request mentah yang diterima)`.
+async fn serve_sequence(
+    responses: Vec<(&'static str, &'static str, String)>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let captured = Arc::new(Mutex::new(String::new()));
+    let captured = Arc::new(Mutex::new(Vec::new()));
     let sink = captured.clone();
     tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        // Baca header + body (sesuai Content-Length).
-        loop {
-            let n = socket.read(&mut chunk).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            let text = String::from_utf8_lossy(&buf);
-            if let Some(header_end) = text.find("\r\n\r\n") {
-                let len = text[..header_end]
-                    .lines()
-                    .find_map(|l| {
-                        let l = l.to_ascii_lowercase();
-                        l.strip_prefix("content-length:")
-                            .map(|v| v.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                if buf.len() >= header_end + 4 + len {
+        for (status, content_type, body) in responses {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                if n == 0 {
                     break;
                 }
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if let Some(header_end) = text.find("\r\n\r\n") {
+                    let len = text[..header_end]
+                        .lines()
+                        .find_map(|l| {
+                            let l = l.to_ascii_lowercase();
+                            l.strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= header_end + 4 + len {
+                        break;
+                    }
+                }
             }
+            sink.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf).to_string());
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.ok();
         }
-        *sink.lock().unwrap() = String::from_utf8_lossy(&buf).to_string();
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        socket.write_all(response.as_bytes()).await.unwrap();
-        socket.shutdown().await.ok();
     });
     (format!("http://{addr}/v1/"), captured)
+}
+
+fn extract_json_body(raw_http_request: &str) -> Value {
+    let (_, body) = raw_http_request.split_once("\r\n\r\n").unwrap();
+    serde_json::from_str(body).unwrap()
 }
 
 fn sse(chunks: &[&str]) -> String {
@@ -67,7 +76,7 @@ async fn streams_text_from_openai_compatible_server() {
         r#"{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}"#,
         "[DONE]",
     ]);
-    let (base_url, captured) = serve_once("200 OK", "text/event-stream", body).await;
+    let (base_url, captured) = serve_sequence(vec![("200 OK", "text/event-stream", body)]).await;
 
     let mut agent = Agent::new(AgentConfig {
         provider_id: "openai-compatible".into(),
@@ -99,7 +108,7 @@ async fn streams_text_from_openai_compatible_server() {
     assert_eq!(result.usage.output_tokens, 4);
     assert_eq!(*deltas.lock().unwrap(), vec!["Halo", " dari Rust"]);
 
-    let request = captured.lock().unwrap().clone();
+    let request = captured.lock().unwrap()[0].clone();
     assert!(
         request.starts_with("POST /v1/chat/completions "),
         "{request}"
@@ -109,21 +118,105 @@ async fn streams_text_from_openai_compatible_server() {
             .to_ascii_lowercase()
             .contains("authorization: bearer sk-test")
     );
-    assert!(request.contains(r#""model":"test-model""#));
-    assert!(request.contains(r#""stream":true"#));
-    assert!(
-        request.contains(r#"{"content":"Kamu ringkas.","role":"system"}"#)
-            || request.contains(r#"{"role":"system","content":"Kamu ringkas."}"#)
+    let parsed = extract_json_body(&request);
+    assert_eq!(parsed["model"], "test-model");
+    assert_eq!(parsed["stream"], true);
+    assert_eq!(
+        parsed["messages"][0],
+        json!({ "role": "system", "content": "Kamu ringkas." })
     );
 }
 
 #[tokio::test]
+async fn executes_multi_turn_tool_call_over_http_sse() {
+    #[derive(Deserialize)]
+    struct CityArg {
+        city: String,
+    }
+
+    let turn1 = sse(&[
+        r#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_sby","type":"function","function":{"name":"get_weather","arguments":"{\"ci"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ty\":\"Surabaya\"}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":8}}"#,
+        "[DONE]",
+    ]);
+    let turn2 = sse(&[
+        r#"{"choices":[{"delta":{"role":"assistant","content":"Suhu Surabaya 34C."}}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":35,"completion_tokens":6}}"#,
+        "[DONE]",
+    ]);
+
+    let (base_url, captured) = serve_sequence(vec![
+        ("200 OK", "text/event-stream", turn1),
+        ("200 OK", "text/event-stream", turn2),
+    ])
+    .await;
+
+    let weather =
+        create_tool(
+            "get_weather",
+            "Ambil cuaca kota",
+            json!({
+                "properties": { "city": { "type": "string" } },
+                "required": ["city"]
+            }),
+            |arg: CityArg, _| async move {
+                Ok::<_, Infallible>(json!({ "city": arg.city, "temp_c": 34 }))
+            },
+        )
+        .arced();
+
+    let mut agent = Agent::new(AgentConfig {
+        provider_id: "openai-compatible".into(),
+        model_id: "test-model".into(),
+        api_key: Some("sk-test".into()),
+        base_url: Some(base_url),
+        tools: vec![weather],
+        ..Default::default()
+    })
+    .unwrap();
+
+    let result = agent.run("Berapa suhu Surabaya?").await;
+    assert_eq!(
+        result.status,
+        AgentRunStatus::Completed,
+        "{:?}",
+        result.error
+    );
+    assert_eq!(result.iterations, 2);
+    assert_eq!(result.output_text, "Suhu Surabaya 34C.");
+    assert_eq!(result.usage.input_tokens, 55);
+    assert_eq!(result.usage.output_tokens, 14);
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+
+    let body1 = extract_json_body(&reqs[0]);
+    assert_eq!(body1["tools"][0]["function"]["name"], "get_weather");
+    assert_eq!(
+        body1["tools"][0]["function"]["parameters"]["type"],
+        "object"
+    );
+
+    let body2 = extract_json_body(&reqs[1]);
+    let msgs = body2["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 3);
+    assert_eq!(msgs[1]["role"], "assistant");
+    assert_eq!(msgs[1]["tool_calls"][0]["id"], "call_sby");
+    assert_eq!(msgs[2]["role"], "tool");
+    assert_eq!(msgs[2]["tool_call_id"], "call_sby");
+    assert!(msgs[2]["content"].as_str().unwrap().contains("34"));
+}
+
+#[tokio::test]
 async fn http_401_fails_with_auth_class() {
-    let (base_url, _) = serve_once(
+    let (base_url, _) = serve_sequence(vec![(
         "401 Unauthorized",
         "application/json",
         r#"{"error":{"message":"invalid api key"}}"#.into(),
-    )
+    )])
     .await;
 
     let mut agent = Agent::new(AgentConfig {

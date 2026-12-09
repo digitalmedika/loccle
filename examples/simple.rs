@@ -1,10 +1,10 @@
-//! Contoh agent sederhana dengan provider OpenAI-compatible.
+//! Simple agent example using an OpenAI-compatible provider.
 //!
-//! Variabel `PROVIDER_API_KEY`, `PROVIDER_BASE_URL`, dan `PROVIDER_MODEL`
-//! dibaca dari environment atau file `.env` di root proyek:
+//! `PROVIDER_API_KEY`, `PROVIDER_BASE_URL`, and `PROVIDER_MODEL` are read from
+//! the environment or a `.env` file at the project root:
 //!
 //! ```sh
-//! cargo run --example simple -- "Jelaskan Rust dalam satu kalimat"
+//! cargo run --example simple -- "Explain Rust in one sentence"
 //! ```
 
 use std::io::Write;
@@ -13,12 +13,12 @@ use sontoloyo::{Agent, AgentConfig, AgentEvent, AgentRunStatus};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Muat `.env` bila ada; variabel environment yang sudah di-set tetap diutamakan.
+    // Load `.env` if present; existing environment variables take precedence.
     dotenvy::dotenv().ok();
 
     let prompt = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     let prompt = if prompt.is_empty() {
-        "Halo! Perkenalkan dirimu secara singkat.".to_string()
+        "Hello! Introduce yourself briefly.".to_string()
     } else {
         prompt
     };
@@ -35,7 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     })?;
 
-    // Stream teks ke stdout saat model menghasilkan output.
+    // Stream text to stdout as the model generates output.
     agent.subscribe(|event| match event {
         AgentEvent::AssistantReasoningDelta { text, .. } => {
             eprint!("\x1b[2m{text}\x1b[0m");
@@ -47,7 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     });
 
-    // Ctrl+C membatalkan run.
+    // Cancel the active run on Ctrl+C.
     let abort = agent.abort_handle();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -60,11 +60,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match result.status {
         AgentRunStatus::Completed => eprintln!(
-            "\n[selesai] iterasi={} input_tokens={} output_tokens={}",
+            "\n[done] iterations={} input_tokens={} output_tokens={}",
             result.iterations, result.usage.input_tokens, result.usage.output_tokens
         ),
-        AgentRunStatus::Aborted => eprintln!("\n[dibatalkan]"),
-        _ => eprintln!("\n[gagal] {}", result.error.unwrap_or_default()),
+        AgentRunStatus::Aborted => eprintln!("\n[aborted]"),
+        _ => eprintln!("\n[failed] {}", result.error.unwrap_or_default()),
     }
     Ok(())
 }

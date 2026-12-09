@@ -13,8 +13,8 @@ use serde_json::{Map, Value, json};
 use super::sse::SseParser;
 use crate::error::AgentError;
 use crate::types::{
-    AgentMessage, AgentMessagePart, AgentMessageRole, AgentModel, AgentModelEvent,
-    AgentModelFinishReason, AgentModelRequest, AgentUsage, ProviderErrorClass,
+    AgentMessage, AgentMessageRole, AgentModel, AgentModelEvent, AgentModelFinishReason,
+    AgentModelRequest, AgentUsage, ProviderErrorClass,
 };
 
 pub struct OpenAICompatibleModel {
@@ -38,20 +38,20 @@ impl OpenAICompatibleModel {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
             let value = HeaderValue::from_str(&format!("Bearer {}", key.trim()))
-                .map_err(|e| AgentError::InvalidConfig(format!("apiKey tidak valid: {e}")))?;
+                .map_err(|e| AgentError::InvalidConfig(format!("invalid apiKey: {e}")))?;
             headers.insert(AUTHORIZATION, value);
         }
         for (k, v) in extra_headers {
             let name = HeaderName::from_bytes(k.as_bytes())
-                .map_err(|e| AgentError::InvalidConfig(format!("header '{k}' tidak valid: {e}")))?;
+                .map_err(|e| AgentError::InvalidConfig(format!("invalid header '{k}': {e}")))?;
             let value = HeaderValue::from_str(&v)
-                .map_err(|e| AgentError::InvalidConfig(format!("header '{k}' tidak valid: {e}")))?;
+                .map_err(|e| AgentError::InvalidConfig(format!("invalid header '{k}': {e}")))?;
             headers.insert(name, value);
         }
 
         let client = reqwest::Client::builder()
             .build()
-            .map_err(|e| AgentError::InvalidConfig(format!("gagal membuat HTTP client: {e}")))?;
+            .map_err(|e| AgentError::InvalidConfig(format!("failed to build HTTP client: {e}")))?;
 
         Ok(Self {
             client,
@@ -80,7 +80,7 @@ impl AgentModel for OpenAICompatibleModel {
             let response = match req.send().await {
                 Ok(r) => r,
                 Err(e) => {
-                    yield error_finish(format!("Request ke provider gagal: {e}"), ProviderErrorClass::Unknown);
+                    yield error_finish(format!("Provider request failed: {e}"), ProviderErrorClass::Unknown);
                     return;
                 }
             };
@@ -89,7 +89,7 @@ impl AgentModel for OpenAICompatibleModel {
             if !status.is_success() {
                 let text = response.text().await.unwrap_or_default();
                 let class = classify_http_error(status.as_u16(), &text);
-                yield error_finish(format!("Provider mengembalikan HTTP {status}: {}", text.trim()), class);
+                yield error_finish(format!("Provider returned HTTP {status}: {}", text.trim()), class);
                 return;
             }
 
@@ -102,7 +102,7 @@ impl AgentModel for OpenAICompatibleModel {
                 let payloads = match bytes.next().await {
                     Some(Ok(chunk)) => parser.push(&chunk),
                     Some(Err(e)) => {
-                        yield error_finish(format!("Stream provider terputus: {e}"), ProviderErrorClass::Unknown);
+                        yield error_finish(format!("Provider stream interrupted: {e}"), ProviderErrorClass::Unknown);
                         return;
                     }
                     None => {
@@ -121,8 +121,8 @@ impl AgentModel for OpenAICompatibleModel {
                                 yield ev;
                             }
                         }
-                        Err(finish) => {
-                            yield finish;
+                        Err((msg, class)) => {
+                            yield error_finish(msg, class);
                             return;
                         }
                     }
@@ -193,23 +193,26 @@ fn encode_message(message: &AgentMessage, out: &mut Vec<Value>) {
         }
         AgentMessageRole::Assistant => {
             let text = message.text();
+            let reasoning = message.reasoning_text();
             let tool_calls: Vec<Value> = message
-                .content
-                .iter()
-                .filter_map(|p| match p {
-                    AgentMessagePart::ToolCall {
-                        tool_call_id,
-                        tool_name,
-                        input,
-                    } => Some(json!({
-                        "id": tool_call_id,
-                        "type": "function",
-                        "function": {
-                            "name": tool_name,
-                            "arguments": serde_json::to_string(input).unwrap_or_else(|_| "{}".into()),
-                        }
-                    })),
-                    _ => None,
+                .tool_calls()
+                .map(|call| {
+                    let mut obj = Map::new();
+                    obj.insert("id".into(), json!(call.tool_call_id));
+                    obj.insert("type".into(), json!("function"));
+                    obj.insert(
+                        "function".into(),
+                        json!({
+                            "name": call.tool_name,
+                            "arguments": serde_json::to_string(&call.input)
+                                .unwrap_or_else(|_| "{}".into()),
+                        }),
+                    );
+                    if let Some(extra) = call.metadata.as_ref().and_then(|m| m.get("extra_content"))
+                    {
+                        obj.insert("extra_content".into(), extra.clone());
+                    }
+                    Value::Object(obj)
                 })
                 .collect();
             let mut obj = Map::new();
@@ -222,6 +225,9 @@ fn encode_message(message: &AgentMessage, out: &mut Vec<Value>) {
                     json!(text)
                 },
             );
+            if !reasoning.is_empty() {
+                obj.insert("reasoning_content".into(), json!(reasoning));
+            }
             if !tool_calls.is_empty() {
                 obj.insert("tool_calls".into(), Value::Array(tool_calls));
             }
@@ -232,19 +238,16 @@ fn encode_message(message: &AgentMessage, out: &mut Vec<Value>) {
 }
 
 fn encode_tool_results(message: &AgentMessage, out: &mut Vec<Value>) {
-    for part in &message.content {
-        if let AgentMessagePart::ToolResult {
-            tool_call_id,
-            output,
-            ..
-        } = part
-        {
-            let content = match output {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            out.push(json!({ "role": "tool", "tool_call_id": tool_call_id, "content": content }));
-        }
+    for res in message.tool_results() {
+        let content = match &res.output {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        out.push(json!({
+            "role": "tool",
+            "tool_call_id": res.tool_call_id,
+            "content": content,
+        }));
     }
 }
 
@@ -264,7 +267,7 @@ impl ChunkState {
     pub(crate) fn handle_payload(
         &mut self,
         payload: &str,
-    ) -> Result<Vec<AgentModelEvent>, AgentModelEvent> {
+    ) -> Result<Vec<AgentModelEvent>, (String, ProviderErrorClass)> {
         let chunk: Value = match serde_json::from_str(payload) {
             Ok(v) => v,
             // Abaikan payload non-JSON (keep-alive dsb.).
@@ -278,7 +281,7 @@ impl ChunkState {
                 .map(str::to_string)
                 .unwrap_or_else(|| err.to_string());
             let class = classify_error_message(&msg, err.get("code").and_then(Value::as_str));
-            return Err(error_finish(msg, class));
+            return Err((msg, class));
         }
 
         let mut events = Vec::new();
@@ -310,6 +313,9 @@ impl ChunkState {
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for (pos, call) in calls.iter().enumerate() {
                         let function = call.get("function");
+                        let metadata = call
+                            .get("extra_content")
+                            .map(|ec| json!({ "extra_content": ec }));
                         events.push(AgentModelEvent::ToolCallDelta {
                             index: call
                                 .get("index")
@@ -331,6 +337,8 @@ impl ChunkState {
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string),
+                            input: None,
+                            metadata,
                         });
                     }
                 }
@@ -410,38 +418,38 @@ fn classify_error_message(message: &str, code: Option<&str>) -> ProviderErrorCla
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::AgentToolDefinition;
+    use crate::types::{AgentMessagePart, AgentToolDefinition, AgentToolResultPart};
 
     #[test]
     fn builds_body_with_system_tools_and_history() {
         let mut assistant = AgentMessage::new(
             AgentMessageRole::Assistant,
-            vec![AgentMessagePart::ToolCall {
-                tool_call_id: "call_1".into(),
-                tool_name: "get_weather".into(),
-                input: json!({ "city": "Jakarta" }),
-            }],
+            vec![
+                AgentMessagePart::Reasoning {
+                    text: "cek kota".into(),
+                    redacted: None,
+                    metadata: None,
+                },
+                AgentMessagePart::tool_call("call_1", "get_weather", json!({ "city": "Jakarta" })),
+            ],
         );
         assistant.model_info = None;
-        let tool = AgentMessage::new(
-            AgentMessageRole::Tool,
-            vec![AgentMessagePart::ToolResult {
-                tool_call_id: "call_1".into(),
-                tool_name: "get_weather".into(),
-                output: json!({ "forecast": "cerah" }),
-                is_error: None,
-            }],
-        );
+        let tool = AgentMessage::tool_result(AgentToolResultPart {
+            tool_call_id: "call_1".into(),
+            tool_name: "get_weather".into(),
+            output: json!({ "forecast": "cerah" }),
+            is_error: None,
+        });
         let mut options = Map::new();
         options.insert("temperature".into(), json!(0.2));
         let request = AgentModelRequest {
             system_prompt: Some("Kamu asisten.".into()),
             messages: vec![AgentMessage::user("Cuaca?"), assistant, tool],
-            tools: vec![AgentToolDefinition {
-                name: "get_weather".into(),
-                description: "Cuaca kota".into(),
-                input_schema: json!({ "type": "object" }),
-            }],
+            tools: vec![AgentToolDefinition::new(
+                "get_weather",
+                "Cuaca kota",
+                json!({ "type": "object" }),
+            )],
             options,
         };
 
@@ -457,6 +465,7 @@ mod tests {
         );
         assert_eq!(msgs[1], json!({ "role": "user", "content": "Cuaca?" }));
         assert_eq!(msgs[2]["content"], Value::Null);
+        assert_eq!(msgs[2]["reasoning_content"], "cek kota");
         assert_eq!(
             msgs[2]["tool_calls"][0]["function"]["arguments"],
             "{\"city\":\"Jakarta\"}"
@@ -498,6 +507,8 @@ mod tests {
                 tool_call_id: Some("c1".into()),
                 tool_name: Some("f".into()),
                 input_text: Some("{\"a\"".into()),
+                input: None,
+                metadata: None,
             }]
         );
 
@@ -527,11 +538,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err,
-            AgentModelEvent::Finish {
-                reason: AgentModelFinishReason::Error,
-                error: Some("too long".into()),
-                error_class: Some(ProviderErrorClass::ContextWindowExceeded),
-            }
+            ("too long".into(), ProviderErrorClass::ContextWindowExceeded)
         );
     }
 
