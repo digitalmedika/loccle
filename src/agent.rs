@@ -1,9 +1,9 @@
 //! Stateless agent loop (equivalent to `@cline/agents` `AgentRuntime`).
 //!
-//! Stage 2: conversation loop + full tool calling (sequential & parallel execution,
-//! tool timeouts, streaming `tool-call-delta` / `tool-updated` progress, invalid JSON
-//! argument recovery without failing the run, `success_context`, and
-//! `lifecycle.completes_run` & `CompletionPolicy`).
+//! Stages 1–3: conversation loop, full tool calling (sequential & parallel execution,
+//! tool timeouts, streaming progress, invalid JSON recovery, `success_context`,
+//! `lifecycle.completes_run` & `CompletionPolicy`), 7-stage lifecycle hooks, plugins,
+//! `prepare_turn` request projection, and tool policies & approval callbacks.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -11,11 +11,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use futures::future::join_all;
+use futures::future::try_join_all;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::AgentError;
+use crate::hooks::{
+    AfterModelHook, AfterRunHook, AfterToolHook, AgentAfterModelContext, AgentAfterRunContext,
+    AgentAfterToolContext, AgentBeforeModelContext, AgentBeforeToolContext,
+    AgentPrepareTurnContext, AgentRunLifecycleContext, AgentRuntimeHooks, AgentRuntimePlugin,
+    AgentRuntimePluginContext, BeforeModelHook, BeforeRunHook, BeforeToolHook, OnEventHook,
+    PrepareTurnHandler, StatusNoticeEmitter, TOOL_REJECTION_SUFFIX, ToolApprovalHandler,
+    ToolApprovalRequest, ToolApprovalResult, ToolPolicy, resolve_tool_policy,
+};
 use crate::llms::{self, ProviderConfig};
 use crate::tool::{
     AgentTool, AgentToolContext, normalize_json_like_strings_for_schema,
@@ -26,7 +34,7 @@ use crate::types::{
     AgentModelFinishReason, AgentModelRequest, AgentRunInput, AgentRunResult, AgentRunStatus,
     AgentRuntimeStateSnapshot, AgentToolCallPart, AgentToolDefinition, AgentToolResult,
     AgentToolResultPart, AgentUsage, CompletionPolicy, ModelInfoRef, ProviderErrorClass,
-    ToolExecutionMode, create_uid,
+    ToolExecutionMode, create_uid, now_millis,
 };
 
 const CONTENT_FILTER_EMPTY_TURN_MESSAGE: &str =
@@ -63,13 +71,25 @@ pub struct AgentConfig {
     pub session_id: Option<String>,
     pub agent_id: Option<String>,
     pub conversation_id: Option<String>,
+    pub parent_agent_id: Option<String>,
+    pub agent_role: Option<String>,
     pub system_prompt: Option<String>,
     /// Extra options merged into the model request body (e.g. `temperature`, `max_tokens`).
     pub model_options: Map<String, Value>,
     /// Tools available for the model to call.
     pub tools: Vec<Arc<dyn AgentTool>>,
+    /// Lifecycle hooks observing or controlling the runtime loop.
+    pub hooks: Option<AgentRuntimeHooks>,
+    /// Runtime plugins contributing tools and/or hooks during initialization.
+    pub plugins: Vec<Arc<dyn AgentRuntimePlugin>>,
     /// Default execution mode for tools that do not specify their own `execution_mode`.
     pub tool_execution: ToolExecutionMode,
+    /// Per-tool (and `"*"` wildcard) enablement and auto-approval policies.
+    pub tool_policies: HashMap<String, ToolPolicy>,
+    /// Callback invoked when a tool policy requires explicit approval (`auto_approve == Some(false)`).
+    pub request_tool_approval: Option<ToolApprovalHandler>,
+    /// Host-owned request projection callback invoked before each model call.
+    pub prepare_turn: Option<PrepareTurnHandler>,
     /// Run completion policy (`require_completion_tool`, `completion_guard`).
     pub completion_policy: Option<CompletionPolicy>,
     /// Extra metadata forwarded to `AgentToolContext::metadata`.
@@ -156,14 +176,54 @@ impl ToolRegistry {
     }
 }
 
+#[derive(Default)]
+struct HookBag {
+    before_run: Vec<BeforeRunHook>,
+    after_run: Vec<AfterRunHook>,
+    before_model: Vec<BeforeModelHook>,
+    after_model: Vec<AfterModelHook>,
+    before_tool: Vec<BeforeToolHook>,
+    after_tool: Vec<AfterToolHook>,
+    on_event: Arc<Mutex<Vec<OnEventHook>>>,
+}
+
+impl HookBag {
+    fn register(&mut self, hooks: AgentRuntimeHooks) {
+        if let Some(h) = hooks.before_run {
+            self.before_run.push(h);
+        }
+        if let Some(h) = hooks.after_run {
+            self.after_run.push(h);
+        }
+        if let Some(h) = hooks.before_model {
+            self.before_model.push(h);
+        }
+        if let Some(h) = hooks.after_model {
+            self.after_model.push(h);
+        }
+        if let Some(h) = hooks.before_tool {
+            self.before_tool.push(h);
+        }
+        if let Some(h) = hooks.after_tool {
+            self.after_tool.push(h);
+        }
+        if let Some(h) = hooks.on_event {
+            self.on_event.lock().unwrap().push(h);
+        }
+    }
+}
+
 struct State {
     agent_id: String,
+    agent_role: Option<String>,
+    parent_agent_id: Option<String>,
     run_id: Option<String>,
     status: AgentRunStatus,
     iteration: u32,
     messages: Vec<AgentMessage>,
     pending_tool_calls: Vec<String>,
     usage: AgentUsage,
+    last_request_input_tokens: u64,
     last_error: Option<String>,
     last_error_class: Option<ProviderErrorClass>,
 }
@@ -171,6 +231,7 @@ struct State {
 /// Reason a run stopped before normal completion.
 enum Stop {
     Aborted,
+    Controlled(Option<String>),
     Failed(String),
 }
 
@@ -188,7 +249,7 @@ struct PreparedToolExecution {
 
 struct ExecutedToolOutcome {
     message: AgentMessage,
-    hook_context: Option<String>,
+    hook_contexts: Vec<String>,
 }
 
 type ListenerEntry = (SubscriptionId, AgentEventListener);
@@ -201,7 +262,13 @@ pub struct Agent {
     system_prompt: Option<String>,
     model_options: Map<String, Value>,
     tools: ToolRegistry,
+    hooks: HookBag,
+    pending_plugins: Vec<Arc<dyn AgentRuntimePlugin>>,
+    initialized: bool,
     tool_execution: ToolExecutionMode,
+    tool_policies: HashMap<String, ToolPolicy>,
+    request_tool_approval_fn: Option<ToolApprovalHandler>,
+    prepare_turn_fn: Option<PrepareTurnHandler>,
     completion_policy: Option<CompletionPolicy>,
     tool_context_metadata: Option<Map<String, Value>>,
     cwd: Option<PathBuf>,
@@ -236,20 +303,38 @@ impl Agent {
             tools.register(tool)?;
         }
 
+        let mut hooks = HookBag::default();
+        if let Some(initial_hooks) = config.hooks {
+            hooks.register(initial_hooks);
+        }
+
         let conversation_id = config
             .conversation_id
             .map(|c| c.trim().to_string())
             .filter(|c| !c.is_empty());
 
+        let session_id = config
+            .session_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let initialized = config.plugins.is_empty();
+
         Ok(Self {
             model,
             message_model_info,
-            session_id: config.session_id,
+            session_id,
             conversation_id,
             system_prompt: config.system_prompt,
             model_options: config.model_options,
             tools,
+            hooks,
+            pending_plugins: config.plugins,
+            initialized,
             tool_execution: config.tool_execution,
+            tool_policies: config.tool_policies,
+            request_tool_approval_fn: config.request_tool_approval,
+            prepare_turn_fn: config.prepare_turn,
             completion_policy: config.completion_policy,
             tool_context_metadata: config.tool_context_metadata,
             cwd: config.cwd,
@@ -260,12 +345,15 @@ impl Agent {
             pending_hook_contexts: Vec::new(),
             state: State {
                 agent_id: config.agent_id.unwrap_or_else(|| create_uid("agent")),
+                agent_role: config.agent_role,
+                parent_agent_id: config.parent_agent_id,
                 run_id: None,
                 status: AgentRunStatus::Idle,
                 iteration: 0,
                 messages: config.initial_messages,
                 pending_tool_calls: Vec::new(),
                 usage: AgentUsage::default(),
+                last_request_input_tokens: 0,
                 last_error: None,
                 last_error_class: None,
             },
@@ -279,6 +367,11 @@ impl Agent {
     /// Register or replace a tool after `Agent` construction.
     pub fn register_tool(&mut self, tool: impl Into<Arc<dyn AgentTool>>) -> Result<(), AgentError> {
         self.tools.register(tool.into())
+    }
+
+    /// Register additional lifecycle hooks after `Agent` construction.
+    pub fn register_hooks(&mut self, hooks: AgentRuntimeHooks) {
+        self.hooks.register(hooks);
     }
 
     /// Start a run with new user input.
@@ -321,6 +414,8 @@ impl Agent {
     pub fn snapshot(&self) -> AgentRuntimeStateSnapshot {
         AgentRuntimeStateSnapshot {
             agent_id: self.state.agent_id.clone(),
+            agent_role: self.state.agent_role.clone(),
+            parent_agent_id: self.state.parent_agent_id.clone(),
             conversation_id: self.conversation_id.clone(),
             run_id: self.state.run_id.clone(),
             status: self.state.status,
@@ -337,7 +432,7 @@ impl Agent {
         &self.state.messages
     }
 
-    /// Replace the conversation with persisted messages; listeners, tools, and model are preserved.
+    /// Replace the conversation with persisted messages; listeners, tools, hooks, plugins, and model are preserved.
     pub fn restore(&mut self, messages: Vec<AgentMessage>) {
         self.abort();
         self.state.run_id = None;
@@ -345,10 +440,35 @@ impl Agent {
         self.state.iteration = 0;
         self.state.pending_tool_calls.clear();
         self.state.usage = AgentUsage::default();
+        self.state.last_request_input_tokens = 0;
         self.state.last_error = None;
         self.state.last_error_class = None;
         self.pending_hook_contexts.clear();
         self.state.messages = messages;
+    }
+
+    async fn ensure_initialized(&mut self) -> Result<(), AgentError> {
+        if self.initialized {
+            return Ok(());
+        }
+        let plugins = std::mem::take(&mut self.pending_plugins);
+        for plugin in plugins {
+            let ctx = AgentRuntimePluginContext {
+                agent_id: self.state.agent_id.clone(),
+                agent_role: self.state.agent_role.clone(),
+                system_prompt: self.system_prompt.clone(),
+            };
+            if let Some(setup) = plugin.setup(ctx).await? {
+                for tool in setup.tools {
+                    self.tools.register(tool)?;
+                }
+                if let Some(hooks) = setup.hooks {
+                    self.hooks.register(hooks);
+                }
+            }
+        }
+        self.initialized = true;
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -356,6 +476,8 @@ impl Agent {
     // -------------------------------------------------------------------------
 
     async fn execute(&mut self, input: Option<AgentRunInput>) -> AgentRunResult {
+        let init_err = self.ensure_initialized().await.err();
+
         let token = self.abort.start();
         let run_id = create_uid("run");
         self.state.run_id = Some(run_id.clone());
@@ -363,13 +485,16 @@ impl Agent {
         self.state.iteration = 0;
         self.state.pending_tool_calls.clear();
         self.state.usage = AgentUsage::default();
+        self.state.last_request_input_tokens = 0;
         self.state.last_error = None;
         self.state.last_error_class = None;
         self.pending_hook_contexts.clear();
 
-        self.emit_with(|snapshot| AgentEvent::RunStarted { run_id, snapshot });
+        let outcome = match init_err {
+            Some(err) => Err(Stop::Failed(err.to_string())),
+            None => self.run_entry(run_id, input, &token).await,
+        };
 
-        let outcome = self.run_loop(input, &token).await;
         self.abort.clear();
         self.state.pending_tool_calls.clear();
 
@@ -381,11 +506,18 @@ impl Agent {
                 self.state.last_error = Some("Agent run aborted".into());
                 self.finish_run(AgentRunStatus::Aborted, None, None)
             }
+            Err(Stop::Controlled(reason)) => {
+                self.state.last_error =
+                    Some(reason.unwrap_or_else(|| "Run stopped by runtime control".into()));
+                self.finish_run(AgentRunStatus::Aborted, None, None)
+            }
             Err(Stop::Failed(error)) => {
                 self.state.last_error = Some(error.clone());
                 self.finish_run(AgentRunStatus::Failed, None, Some(error))
             }
         };
+
+        self.call_after_run_hooks(&result).await;
 
         if result.status == AgentRunStatus::Failed {
             let err = result.error.clone().unwrap_or_default();
@@ -394,15 +526,30 @@ impl Agent {
                 error: err,
                 error_class: err_class,
                 snapshot,
-            });
+            })
+            .await;
         } else {
             let res = result.clone();
             self.emit_with(|snapshot| AgentEvent::RunFinished {
                 result: res,
                 snapshot,
-            });
+            })
+            .await;
         }
         result
+    }
+
+    /// Executes `before_run` hooks, emits `RunStarted`, and enters the main iteration loop.
+    async fn run_entry(
+        &mut self,
+        run_id: String,
+        input: Option<AgentRunInput>,
+        token: &CancellationToken,
+    ) -> Result<Option<String>, Stop> {
+        self.call_before_run_hooks().await?;
+        self.emit_with(|snapshot| AgentEvent::RunStarted { run_id, snapshot })
+            .await;
+        self.run_loop(input, token).await
     }
 
     /// Returns `Ok(Some(output_text))` if the run ended via a terminal completion tool,
@@ -413,14 +560,14 @@ impl Agent {
         token: &CancellationToken,
     ) -> Result<Option<String>, Stop> {
         for message in input.map(AgentRunInput::into_messages).unwrap_or_default() {
-            self.push_message(message);
+            self.push_message(message).await;
         }
 
         if let Some(reminder) = self.completion_tool_reminder_message() {
-            self.add_user_reminder_message(reminder);
+            self.add_user_reminder_message(reminder).await;
         }
 
-        self.flush_pending_hook_contexts();
+        self.flush_pending_hook_contexts().await;
 
         while self
             .max_iterations
@@ -434,16 +581,18 @@ impl Agent {
             self.emit_with(|snapshot| AgentEvent::TurnStarted {
                 iteration,
                 snapshot,
-            });
+            })
+            .await;
 
             // Clear the previous turn's error state so it never leaks into this turn.
             self.state.last_error = None;
             self.state.last_error_class = None;
 
+            let request = self.prepare_model_request(token).await?;
             let GeneratedTurn {
                 message,
                 finish_reason,
-            } = self.generate_assistant_message(token).await?;
+            } = self.stream_prepared_request(request, token).await?;
 
             if finish_reason == AgentModelFinishReason::Aborted {
                 return Err(Stop::Aborted);
@@ -462,7 +611,7 @@ impl Agent {
             }
 
             let tool_calls: Vec<AgentToolCallPart> = message.tool_calls().cloned().collect();
-            self.record_assistant_message(message, finish_reason);
+            self.record_assistant_message(message, finish_reason).await;
 
             if tool_calls.is_empty() {
                 match finish_reason {
@@ -484,12 +633,13 @@ impl Agent {
                     iteration,
                     tool_call_count: 0,
                     snapshot,
-                });
+                })
+                .await;
 
                 let reminders = self.completion_reminder_messages();
                 if !reminders.is_empty() {
                     for reminder in reminders {
-                        self.add_user_reminder_message(reminder);
+                        self.add_user_reminder_message(reminder).await;
                     }
                     continue;
                 }
@@ -501,11 +651,11 @@ impl Agent {
             self.state.pending_tool_calls =
                 tool_calls.iter().map(|c| c.tool_call_id.clone()).collect();
 
-            let tool_messages = self.execute_tool_calls(&tool_calls, token).await;
+            let tool_messages = self.execute_tool_calls(&tool_calls, token).await?;
             self.state.pending_tool_calls.clear();
 
             for tool_message in &tool_messages {
-                self.push_message(tool_message.clone());
+                self.push_message(tool_message.clone()).await;
             }
 
             if token.is_cancelled() {
@@ -522,13 +672,14 @@ impl Agent {
                 ));
             }
 
-            self.flush_pending_hook_contexts();
+            self.flush_pending_hook_contexts().await;
             let tool_call_count = tool_calls.len();
             self.emit_with(|snapshot| AgentEvent::TurnFinished {
                 iteration,
                 tool_call_count,
                 snapshot,
-            });
+            })
+            .await;
 
             if let Some(terminal_message) =
                 self.find_completing_tool_message(&tool_calls, &tool_messages)
@@ -544,22 +695,106 @@ impl Agent {
         )))
     }
 
-    async fn generate_assistant_message(
-        &mut self,
+    // -------------------------------------------------------------------------
+    // Model request preparation (`prepareTurn` + `beforeModel`) & streaming
+    // -------------------------------------------------------------------------
+
+    async fn prepare_model_request(
+        &self,
         token: &CancellationToken,
-    ) -> Result<GeneratedTurn, Stop> {
-        let usage_before = self.state.usage.clone();
-        let request = AgentModelRequest {
+    ) -> Result<AgentModelRequest, Stop> {
+        let mut request = AgentModelRequest {
             system_prompt: self.system_prompt.clone(),
             messages: self.state.messages.clone(),
             tools: self.tools.definitions(),
             options: self.model_options.clone(),
         };
+
+        if let Some(prepare_turn) = &self.prepare_turn_fn {
+            let listeners = self.listeners.clone();
+            let on_event_hooks = self.hooks.on_event.clone();
+            let snapshot_for_notice = self.snapshot();
+            let emit_notice: StatusNoticeEmitter = Arc::new(
+                move |message: String, metadata: Option<Map<String, Value>>| {
+                    let event = AgentEvent::StatusNotice {
+                        message,
+                        metadata,
+                        snapshot: snapshot_for_notice.clone(),
+                    };
+                    dispatch_event_background(&listeners, &on_event_hooks, event);
+                },
+            );
+
+            let ctx = AgentPrepareTurnContext::new(
+                self.state.agent_id.clone(),
+                self.conversation_id.clone(),
+                self.state.parent_agent_id.clone(),
+                self.state.iteration,
+                request.messages.clone(),
+                request.system_prompt.clone(),
+                request.tools.clone(),
+                self.message_model_info.clone(),
+                token.clone(),
+                false,
+                (self.state.last_request_input_tokens > 0)
+                    .then_some(self.state.last_request_input_tokens),
+                Some(emit_notice),
+            );
+
+            if let Some(projected) = prepare_turn(ctx).await {
+                if let Some(messages) = projected.messages {
+                    request.messages = messages;
+                }
+                if let Some(system_prompt) = projected.system_prompt {
+                    request.system_prompt = Some(system_prompt);
+                }
+            }
+        }
+
+        if token.is_cancelled() {
+            return Err(Stop::Aborted);
+        }
+
+        let before_model_hooks = self.hooks.before_model.clone();
+        for hook in before_model_hooks {
+            let ctx = AgentBeforeModelContext {
+                snapshot: self.snapshot(),
+                request: request.clone(),
+            };
+            if let Some(res) = hook(ctx).await {
+                if token.is_cancelled() {
+                    return Err(Stop::Aborted);
+                }
+                Self::check_stop_control(res.stop, res.reason)?;
+                if let Some(messages) = res.messages {
+                    request.messages = messages;
+                }
+                if let Some(tools) = res.tools {
+                    request.tools = tools;
+                }
+                if let Some(options) = res.options {
+                    request.options = merge_model_options(&request.options, &options);
+                }
+            } else if token.is_cancelled() {
+                return Err(Stop::Aborted);
+            }
+        }
+
+        Ok(request)
+    }
+
+    async fn stream_prepared_request(
+        &mut self,
+        request: AgentModelRequest,
+        token: &CancellationToken,
+    ) -> Result<GeneratedTurn, Stop> {
+        let usage_before = self.state.usage.clone();
         let mut stream = self.model.stream(request);
         let iteration = self.state.iteration;
 
         let mut assembler = MessageAssembler::default();
         let mut finish_reason = AgentModelFinishReason::Unknown;
+        let mut surfaced_request_id: Option<String> = None;
         let mut last_tool_delta_at: Option<Instant> = None;
 
         loop {
@@ -577,7 +812,8 @@ impl Agent {
                         text,
                         accumulated_text,
                         snapshot,
-                    });
+                    })
+                    .await;
                 }
                 AgentModelEvent::ReasoningDelta { text, redacted } => {
                     let accumulated_text = assembler.push_reasoning(&text, redacted);
@@ -586,7 +822,8 @@ impl Agent {
                         text,
                         accumulated_text,
                         snapshot,
-                    });
+                    })
+                    .await;
                 }
                 AgentModelEvent::ToolCallDelta {
                     index,
@@ -612,23 +849,30 @@ impl Agent {
                         self.emit_with(|snapshot| AgentEvent::ToolCallDelta {
                             iteration,
                             snapshot,
-                        });
+                        })
+                        .await;
                     }
                 }
                 AgentModelEvent::Usage { usage } => {
+                    if usage.input_tokens > 0 {
+                        self.state.last_request_input_tokens = usage.input_tokens;
+                    }
                     self.state.usage.add(&usage);
                     let total = self.state.usage.clone();
                     self.emit_with(|snapshot| AgentEvent::UsageUpdated {
                         usage: total,
                         snapshot,
-                    });
+                    })
+                    .await;
                 }
                 AgentModelEvent::Finish {
                     reason,
+                    request_id,
                     error,
                     error_class,
                 } => {
                     finish_reason = reason;
+                    surfaced_request_id = request_id;
                     if error.is_some() {
                         self.state.last_error = error;
                         self.state.last_error_class = error_class;
@@ -637,14 +881,74 @@ impl Agent {
             }
         }
 
+        if token.is_cancelled() {
+            return Err(Stop::Aborted);
+        }
+
         let (parts, metadata) = assembler.finish();
         let mut message = AgentMessage::with_metadata(AgentMessageRole::Assistant, parts, metadata);
         message.metrics = self.state.usage.delta_since(&usage_before);
         message.model_info = self.message_model_info.clone();
+
+        let after_model_hooks = self.hooks.after_model.clone();
+        for hook in after_model_hooks {
+            let ctx = AgentAfterModelContext {
+                snapshot: self.snapshot(),
+                assistant_message: message.clone(),
+                finish_reason,
+                request_id: surfaced_request_id.clone(),
+            };
+            if let Some(control) = hook(ctx).await {
+                Self::check_stop_control(control.stop, control.reason)?;
+            }
+        }
+
         Ok(GeneratedTurn {
             message,
             finish_reason,
         })
+    }
+
+    // -------------------------------------------------------------------------
+    // Run lifecycle hooks (`beforeRun` & `afterRun`)
+    // -------------------------------------------------------------------------
+
+    async fn call_before_run_hooks(&mut self) -> Result<(), Stop> {
+        let hooks = self.hooks.before_run.clone();
+        for hook in hooks {
+            let ctx = AgentRunLifecycleContext {
+                snapshot: self.snapshot(),
+            };
+            if let Some(res) = hook(ctx).await {
+                Self::check_stop_control(res.stop, res.reason)?;
+                if let Some(append) = res.append_context.as_deref().map(str::trim)
+                    && !append.is_empty()
+                {
+                    self.pending_hook_contexts
+                        .push(format_hook_context_block("RunStart", None, append));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn call_after_run_hooks(&self, result: &AgentRunResult) {
+        let hooks = self.hooks.after_run.clone();
+        for hook in hooks {
+            let ctx = AgentAfterRunContext {
+                snapshot: self.snapshot(),
+                result: result.clone(),
+            };
+            hook(ctx).await;
+        }
+    }
+
+    fn check_stop_control(stop: bool, reason: Option<String>) -> Result<(), Stop> {
+        if stop {
+            Err(Stop::Controlled(reason))
+        } else {
+            Ok(())
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -655,12 +959,15 @@ impl Agent {
         &mut self,
         tool_calls: &[AgentToolCallPart],
         token: &CancellationToken,
-    ) -> Vec<AgentMessage> {
+    ) -> Result<Vec<AgentMessage>, Stop> {
         self.pending_hook_contexts.clear();
-        let prepared: Vec<PreparedToolExecution> = tool_calls
-            .iter()
-            .map(|call| self.prepare_tool_execution(call))
-            .collect();
+
+        // Preparation (including `before_tool` hooks and interactive approval prompts)
+        // finishes sequentially for all calls before any parallel tool batch launches.
+        let mut prepared = Vec::with_capacity(tool_calls.len());
+        for call in tool_calls {
+            prepared.push(self.prepare_tool_execution(call).await?);
+        }
 
         let mut messages = Vec::with_capacity(prepared.len());
         let mut hook_contexts = Vec::new();
@@ -674,10 +981,8 @@ impl Agent {
                 .unwrap_or(self.tool_execution);
 
             if mode == ToolExecutionMode::Sequential {
-                let outcome = self.execute_prepared_tool(&prepared[index], token).await;
-                if let Some(ctx) = outcome.hook_context {
-                    hook_contexts.push(ctx);
-                }
+                let outcome = self.execute_prepared_tool(&prepared[index], token).await?;
+                hook_contexts.extend(outcome.hook_contexts);
                 messages.push(outcome.message);
                 index += 1;
                 continue;
@@ -701,21 +1006,25 @@ impl Agent {
                 .iter()
                 .map(|item| self.execute_prepared_tool(item, token))
                 .collect();
-            for outcome in join_all(futures).await {
-                if let Some(ctx) = outcome.hook_context {
-                    hook_contexts.push(ctx);
-                }
+            for outcome in try_join_all(futures).await? {
+                hook_contexts.extend(outcome.hook_contexts);
                 messages.push(outcome.message);
             }
         }
 
         self.pending_hook_contexts.extend(hook_contexts);
-        messages
+        Ok(messages)
     }
 
-    fn prepare_tool_execution(&self, tool_call: &AgentToolCallPart) -> PreparedToolExecution {
-        let entry = self.tools.get_with_def(&tool_call.tool_name);
-        let tool = entry.map(|(t, _)| t.clone());
+    async fn prepare_tool_execution(
+        &mut self,
+        tool_call: &AgentToolCallPart,
+    ) -> Result<PreparedToolExecution, Stop> {
+        let entry = self
+            .tools
+            .get_with_def(&tool_call.tool_name)
+            .map(|(t, d)| (t.clone(), d.clone()));
+        let tool = entry.as_ref().map(|(t, _)| t.clone());
         let mut input = tool_call.input.clone();
         let mut skip_reason: Option<String> = None;
 
@@ -736,20 +1045,143 @@ impl Agent {
             }
         }
 
-        if let Some((_, def)) = entry
+        if let Some((_, def)) = &entry
             && skip_reason.is_none()
         {
             input = normalize_json_like_strings_for_schema(&input, &def.input_schema);
         }
 
+        let mut policy_override: Option<ToolPolicy> = None;
+        if let Some(tool_ref) = &tool
+            && skip_reason.is_none()
+        {
+            let before_tool_hooks = self.hooks.before_tool.clone();
+            for hook in before_tool_hooks {
+                let mut current_call = tool_call.clone();
+                current_call.input = input.clone();
+                let ctx = AgentBeforeToolContext {
+                    snapshot: self.snapshot(),
+                    tool: tool_ref.clone(),
+                    tool_call: current_call,
+                    input: input.clone(),
+                };
+                if let Some(res) = hook(ctx).await {
+                    if let Some(new_input) = res.input {
+                        input = new_input;
+                    }
+                    if let Some(pol) = res.policy {
+                        policy_override = Some(policy_override.unwrap_or_default().merge(pol));
+                    }
+                    if let Some(append) = res.append_context.as_deref().map(str::trim)
+                        && !append.is_empty()
+                    {
+                        self.pending_hook_contexts.push(format_hook_context_block(
+                            "PreToolUse",
+                            Some(tool_call),
+                            append,
+                        ));
+                    }
+                    Self::check_stop_control(res.stop, res.reason.clone())?;
+                    if res.skip {
+                        skip_reason = Some(res.reason.unwrap_or_else(|| {
+                            format!("Tool {} was blocked by a runtime hook", tool_ref.name())
+                        }));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(tool_ref) = &tool
+            && skip_reason.is_none()
+        {
+            let mut policy = resolve_tool_policy(
+                &tool_call.tool_name,
+                Some(&self.tool_policies),
+                tool_ref.policy_dependencies(),
+            );
+            if let Some(ov) = policy_override {
+                policy = policy.merge(ov);
+            }
+
+            if policy.enabled == Some(false) {
+                skip_reason = Some(format!(
+                    "Tool \"{}\" is disabled by policy",
+                    tool_call.tool_name
+                ));
+            } else if policy.auto_approve == Some(false) {
+                let approval = self.request_tool_approval(tool_call, &input, policy).await;
+                if !approval.approved {
+                    let reason = approval
+                        .reason
+                        .unwrap_or_else(|| "Tool was not executed".into());
+                    skip_reason = Some(format!("{reason} -- {TOOL_REJECTION_SUFFIX}"));
+                }
+            }
+        }
+
         let mut normalized_call = tool_call.clone();
         normalized_call.input = input.clone();
 
-        PreparedToolExecution {
+        Ok(PreparedToolExecution {
             tool_call: normalized_call,
             tool,
             input,
             skip_reason,
+        })
+    }
+
+    async fn request_tool_approval(
+        &self,
+        tool_call: &AgentToolCallPart,
+        input: &Value,
+        policy: ToolPolicy,
+    ) -> ToolApprovalResult {
+        let Some(handler) = &self.request_tool_approval_fn else {
+            return ToolApprovalResult {
+                approved: false,
+                reason: Some(format!(
+                    "Tool \"{}\" requires approval but no approval callback is configured",
+                    tool_call.tool_name
+                )),
+            };
+        };
+
+        let fallback_run_or_agent = self
+            .state
+            .run_id
+            .clone()
+            .unwrap_or_else(|| self.state.agent_id.clone());
+        let session_id = self
+            .session_id
+            .clone()
+            .or_else(|| self.conversation_id.clone())
+            .unwrap_or_else(|| fallback_run_or_agent.clone());
+        let conversation_id = self
+            .conversation_id
+            .clone()
+            .unwrap_or(fallback_run_or_agent);
+
+        let request = ToolApprovalRequest {
+            session_id,
+            agent_id: self.state.agent_id.clone(),
+            conversation_id,
+            iteration: self.state.iteration,
+            tool_call_id: tool_call.tool_call_id.clone(),
+            tool_name: tool_call.tool_name.clone(),
+            input: input.clone(),
+            policy,
+        };
+
+        match handler(request).await {
+            Ok(result) => result,
+            Err(err) => ToolApprovalResult {
+                approved: false,
+                reason: Some(format!(
+                    "Tool \"{}\" approval request failed: {err}",
+                    tool_call.tool_name
+                )),
+            },
         }
     }
 
@@ -757,16 +1189,20 @@ impl Agent {
         &self,
         prepared: &PreparedToolExecution,
         token: &CancellationToken,
-    ) -> ExecutedToolOutcome {
+    ) -> Result<ExecutedToolOutcome, Stop> {
         let iteration = self.state.iteration;
+        let started_at_ms = now_millis();
+        let started_instant = Instant::now();
+
         let call_for_start = prepared.tool_call.clone();
         self.emit_with(|snapshot| AgentEvent::ToolStarted {
             iteration,
             tool_call: call_for_start,
             snapshot,
-        });
+        })
+        .await;
 
-        let result: AgentToolResult = if let Some(reason) = &prepared.skip_reason {
+        let mut result: AgentToolResult = if let Some(reason) = &prepared.skip_reason {
             AgentToolResult {
                 output: json!({ "error": reason }),
                 is_error: Some(true),
@@ -775,22 +1211,17 @@ impl Agent {
         } else if let Some(tool) = &prepared.tool {
             let base_snapshot = self.snapshot();
             let listeners = self.listeners.clone();
+            let on_event_hooks = self.hooks.on_event.clone();
             let call_for_update = prepared.tool_call.clone();
             let snapshot_for_update = base_snapshot.clone();
             let emit_update: Arc<dyn Fn(Value) + Send + Sync> = Arc::new(move |update: Value| {
-                let active = listeners.lock().unwrap().clone();
-                if active.is_empty() {
-                    return;
-                }
                 let ev = AgentEvent::ToolUpdated {
                     iteration,
                     tool_call: call_for_update.clone(),
                     update,
                     snapshot: snapshot_for_update.clone(),
                 };
-                for (_, listener) in &active {
-                    listener(&ev);
-                }
+                dispatch_event_background(&listeners, &on_event_hooks, ev);
             });
 
             let ctx = AgentToolContext::new(
@@ -845,14 +1276,53 @@ impl Agent {
             }
         };
 
-        let hook_context = match (&prepared.skip_reason, result.is_error, &prepared.tool) {
-            (None, None | Some(false), Some(tool)) => tool
-                .success_context()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| format_hook_context_block("ToolSuccess", Some(&prepared.tool_call), s)),
-            _ => None,
-        };
+        let ended_at_ms = now_millis();
+        let duration_ms = started_instant.elapsed().as_millis() as u64;
+        let mut hook_contexts = Vec::new();
+
+        if let Some(tool) = &prepared.tool {
+            let after_tool_hooks = self.hooks.after_tool.clone();
+            for hook in after_tool_hooks {
+                let ctx = AgentAfterToolContext {
+                    snapshot: self.snapshot(),
+                    tool: tool.clone(),
+                    tool_call: prepared.tool_call.clone(),
+                    input: prepared.input.clone(),
+                    result: result.clone(),
+                    started_at_ms,
+                    ended_at_ms,
+                    duration_ms,
+                };
+                if let Some(after) = hook(ctx).await {
+                    if let Some(append) = after.append_context.as_deref().map(str::trim)
+                        && !append.is_empty()
+                    {
+                        hook_contexts.push(format_hook_context_block(
+                            "PostToolUse",
+                            Some(&prepared.tool_call),
+                            append,
+                        ));
+                    }
+                    Self::check_stop_control(after.stop, after.reason)?;
+                    if let Some(replaced) = after.result {
+                        result = replaced;
+                    }
+                }
+            }
+        }
+
+        if prepared.skip_reason.is_none()
+            && result.is_error != Some(true)
+            && let Some(tool) = &prepared.tool
+            && let Some(success_ctx) = tool.success_context().map(str::trim)
+            && !success_ctx.is_empty()
+        {
+            hook_contexts.push(format_hook_context_block(
+                "ToolSuccess",
+                Some(&prepared.tool_call),
+                success_ctx,
+            ));
+        }
 
         let message = AgentMessage::tool_result(AgentToolResultPart {
             tool_call_id: prepared.tool_call.tool_call_id.clone(),
@@ -868,12 +1338,13 @@ impl Agent {
             tool_call: call_for_finish,
             message: msg_for_finish,
             snapshot,
-        });
+        })
+        .await;
 
-        ExecutedToolOutcome {
+        Ok(ExecutedToolOutcome {
             message,
-            hook_context,
-        }
+            hook_contexts,
+        })
     }
 
     fn find_completing_tool_message<'a>(
@@ -944,7 +1415,7 @@ impl Agent {
         out
     }
 
-    fn add_user_reminder_message(&mut self, text: String) {
+    async fn add_user_reminder_message(&mut self, text: String) {
         let mut metadata = Map::new();
         metadata.insert("userRunSpan".into(), json!(0));
         let msg = AgentMessage::with_metadata(
@@ -952,10 +1423,10 @@ impl Agent {
             vec![AgentMessagePart::text(text)],
             metadata,
         );
-        self.push_message(msg);
+        self.push_message(msg).await;
     }
 
-    fn flush_pending_hook_contexts(&mut self) {
+    async fn flush_pending_hook_contexts(&mut self) {
         if self.pending_hook_contexts.is_empty() {
             return;
         }
@@ -980,10 +1451,11 @@ impl Agent {
         } else {
             self.state.messages.push(message.clone());
         }
-        self.emit_with(|snapshot| AgentEvent::MessageAdded { message, snapshot });
+        self.emit_with(|snapshot| AgentEvent::MessageAdded { message, snapshot })
+            .await;
     }
 
-    fn record_assistant_message(
+    async fn record_assistant_message(
         &mut self,
         message: AgentMessage,
         finish_reason: AgentModelFinishReason,
@@ -995,13 +1467,15 @@ impl Agent {
             message: msg,
             finish_reason,
             snapshot,
-        });
-        self.push_message(message);
+        })
+        .await;
+        self.push_message(message).await;
     }
 
-    fn push_message(&mut self, message: AgentMessage) {
+    async fn push_message(&mut self, message: AgentMessage) {
         self.state.messages.push(message.clone());
-        self.emit_with(|snapshot| AgentEvent::MessageAdded { message, snapshot });
+        self.emit_with(|snapshot| AgentEvent::MessageAdded { message, snapshot })
+            .await;
     }
 
     fn finish_run(
@@ -1022,6 +1496,7 @@ impl Agent {
         });
         AgentRunResult {
             agent_id: self.state.agent_id.clone(),
+            agent_role: self.state.agent_role.clone(),
             run_id: self.state.run_id.clone().unwrap_or_default(),
             status,
             iterations: self.state.iteration,
@@ -1039,16 +1514,67 @@ impl Agent {
             .unwrap_or_else(|| fallback.to_string())
     }
 
-    fn emit_with(&self, build: impl FnOnce(AgentRuntimeStateSnapshot) -> AgentEvent) {
-        let active = self.listeners.lock().unwrap().clone();
-        if active.is_empty() {
+    async fn emit_with(&self, build: impl FnOnce(AgentRuntimeStateSnapshot) -> AgentEvent) {
+        let active_listeners = self.listeners.lock().unwrap().clone();
+        let active_hooks = self.hooks.on_event.lock().unwrap().clone();
+        if active_listeners.is_empty() && active_hooks.is_empty() {
             return;
         }
         let event = build(self.snapshot());
-        for (_, listener) in &active {
+        for (_, listener) in &active_listeners {
             listener(&event);
         }
+        for hook in &active_hooks {
+            hook(event.clone()).await;
+        }
     }
+}
+
+/// Dispatch an event emitted from a synchronous callback (`emit_update`, `emit_status_notice`):
+/// synchronous subscribers run immediately, and any async `on_event` hooks are spawned on Tokio.
+fn dispatch_event_background(
+    listeners: &Arc<Mutex<Vec<ListenerEntry>>>,
+    on_event_hooks: &Arc<Mutex<Vec<OnEventHook>>>,
+    event: AgentEvent,
+) {
+    let active_listeners = listeners.lock().unwrap().clone();
+    let active_hooks = on_event_hooks.lock().unwrap().clone();
+    for (_, listener) in &active_listeners {
+        listener(&event);
+    }
+    if !active_hooks.is_empty()
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        handle.spawn(async move {
+            for hook in active_hooks {
+                hook(event.clone()).await;
+            }
+        });
+    }
+}
+
+/// Shallow-merge `patch` onto `base`, also shallow-merging nested `"metadata"` maps when both
+/// sides hold JSON objects (matching `mergeModelOptions` in `@cline/shared`).
+fn merge_model_options(
+    base: &Map<String, Value>,
+    patch: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut merged = base.clone();
+    for (k, v) in patch {
+        if k == "metadata"
+            && let (Some(Value::Object(base_meta)), Value::Object(patch_meta)) =
+                (merged.get("metadata"), v)
+        {
+            let mut combined = base_meta.clone();
+            for (mk, mv) in patch_meta {
+                combined.insert(mk.clone(), mv.clone());
+            }
+            merged.insert("metadata".into(), Value::Object(combined));
+            continue;
+        }
+        merged.insert(k.clone(), v.clone());
+    }
+    merged
 }
 
 fn text_from_tool_message(message: &AgentMessage) -> String {
@@ -1401,11 +1927,17 @@ fn merge_tool_input_text(current: &str, incoming: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hooks::{
+        AgentAfterToolResult, AgentBeforeModelResult, AgentBeforeToolResult,
+        AgentPrepareTurnResult, AgentRunStartResult, AgentRuntimePluginSetup, AgentStopControl,
+        approval_handler, create_plugin, prepare_turn_handler,
+    };
     use crate::tool::create_tool;
     use futures::stream::{self, BoxStream};
     use serde::{Deserialize, Serialize};
     use std::convert::Infallible;
     use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     type ScriptFn = Box<dyn Fn(AgentModelRequest) -> Vec<AgentModelEvent> + Send + Sync>;
 
@@ -1462,6 +1994,7 @@ mod tests {
     fn finish(reason: AgentModelFinishReason) -> AgentModelEvent {
         AgentModelEvent::Finish {
             reason,
+            request_id: None,
             error: None,
             error_class: None,
         }
@@ -1517,6 +2050,7 @@ mod tests {
                 }
                 AgentEvent::UsageUpdated { .. } => "usage".into(),
                 AgentEvent::TurnFinished { .. } => "turn-finished".into(),
+                AgentEvent::StatusNotice { message, .. } => format!("notice:{message}"),
                 AgentEvent::RunFinished { .. } => "run-finished".into(),
                 AgentEvent::RunFailed { .. } => "run-failed".into(),
             };
@@ -1570,7 +2104,7 @@ mod tests {
 
         let weather_tool = create_tool(
             "get_weather",
-            "Cuaca kota",
+            "Weather for a city",
             json!({
                 "properties": { "city": { "type": "string" } },
                 "required": ["city"]
@@ -1578,11 +2112,11 @@ mod tests {
             |input: WeatherIn, ctx| async move {
                 ctx.emit_update(json!({ "stage": "fetching", "city": input.city }));
                 Ok::<_, Infallible>(WeatherOut {
-                    forecast: format!("cerah di {}", input.city),
+                    forecast: format!("sunny in {}", input.city),
                 })
             },
         )
-        .success_context("Gunakan satuan Celsius bila relevan.")
+        .success_context("Use Celsius when relevant.")
         .arced();
 
         let model = ScriptedModel::dynamic(vec![
@@ -1599,11 +2133,11 @@ mod tests {
                 assert_eq!(req.messages.len(), 4);
                 assert_eq!(req.messages[2].role, AgentMessageRole::Tool);
                 let res = req.messages[2].tool_results().next().unwrap();
-                assert_eq!(res.output, json!({ "forecast": "cerah di Bandung" }));
+                assert_eq!(res.output, json!({ "forecast": "sunny in Bandung" }));
                 assert!(req.messages[3].text().contains("source=\"ToolSuccess\""));
                 assert!(req.messages[3].text().contains("Celsius"));
                 vec![
-                    text("Cuaca cerah di Bandung."),
+                    text("Sunny in Bandung."),
                     finish(AgentModelFinishReason::Stop),
                 ]
             }),
@@ -1630,10 +2164,10 @@ mod tests {
             _ => {}
         });
 
-        let result = agent.run("Bagaimana cuaca Bandung?").await;
+        let result = agent.run("Weather in Bandung?").await;
         assert_eq!(result.status, AgentRunStatus::Completed);
         assert_eq!(result.iterations, 2);
-        assert_eq!(result.output_text, "Cuaca cerah di Bandung.");
+        assert_eq!(result.output_text, "Sunny in Bandung.");
         assert_eq!(*pending_seen.lock().unwrap(), vec!["call_w1".to_string()]);
         assert_eq!(
             *updates.lock().unwrap(),
@@ -1698,7 +2232,7 @@ mod tests {
                 },
                 finish(AgentModelFinishReason::ToolCalls),
             ],
-            vec![text("selesai"), finish(AgentModelFinishReason::Stop)],
+            vec![text("done"), finish(AgentModelFinishReason::Stop)],
         ]);
 
         let mut agent = Agent::new(AgentConfig {
@@ -1709,7 +2243,7 @@ mod tests {
         })
         .unwrap();
 
-        let result = agent.run("Jalankan paralel").await;
+        let result = agent.run("Run parallel").await;
         assert_eq!(result.status, AgentRunStatus::Completed);
 
         let recorded = log.lock().unwrap().clone();
@@ -1738,7 +2272,7 @@ mod tests {
     async fn tool_timeout_and_invalid_json_become_tool_errors_and_recover() {
         let sleepy = create_tool(
             "sleepy",
-            "tool lambat",
+            "slow tool",
             json!({ "type": "object" }),
             |_: Value, _| async move {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1814,7 +2348,7 @@ mod tests {
                 assert_eq!(err2.is_error, Some(true));
                 assert_eq!(err2.output["error"], "Unknown tool: missing_tool");
 
-                vec![text("pulih"), finish(AgentModelFinishReason::Stop)]
+                vec![text("recovered"), finish(AgentModelFinishReason::Stop)]
             }),
         ]);
 
@@ -1825,9 +2359,9 @@ mod tests {
         })
         .unwrap();
 
-        let result = agent.run("Tes error tool").await;
+        let result = agent.run("Test tool errors").await;
         assert_eq!(result.status, AgentRunStatus::Completed);
-        assert_eq!(result.output_text, "pulih");
+        assert_eq!(result.output_text, "recovered");
     }
 
     #[tokio::test]
@@ -1839,7 +2373,7 @@ mod tests {
 
         let submit = create_tool(
             "submit_result",
-            "Kirim jawaban akhir",
+            "Submit final answer",
             json!({
                 "properties": { "summary": { "type": "string" } },
                 "required": ["summary"]
@@ -1856,17 +2390,14 @@ mod tests {
                 // Reminder is injected before the first turn.
                 let last = req.messages.last().unwrap();
                 assert!(last.text().contains("submit_result"));
-                vec![
-                    text("Saya sudah selesai"),
-                    finish(AgentModelFinishReason::Stop),
-                ]
+                vec![text("I am done"), finish(AgentModelFinishReason::Stop)]
             }),
             Box::new(|req| {
                 // Model tried to stop without calling submit_result -> reminded again.
                 let last = req.messages.last().unwrap();
                 assert!(last.text().contains("submit_result"));
                 vec![
-                    tool_delta("c_sub", "submit_result", "{\"summary\":\"beres\"}"),
+                    tool_delta("c_sub", "submit_result", "{\"summary\":\"all set\"}"),
                     finish(AgentModelFinishReason::ToolCalls),
                 ]
             }),
@@ -1880,10 +2411,10 @@ mod tests {
         })
         .unwrap();
 
-        let result = agent.run("Kerjakan").await;
+        let result = agent.run("Work").await;
         assert_eq!(result.status, AgentRunStatus::Completed);
         assert_eq!(result.iterations, 2);
-        assert_eq!(result.output_text, "submitted: beres");
+        assert_eq!(result.output_text, "submitted: all set");
         assert_eq!(model.requests.lock().unwrap().len(), 2);
     }
 
@@ -1916,7 +2447,7 @@ mod tests {
         })
         .unwrap();
 
-        let result = agent.run("Loop terus").await;
+        let result = agent.run("Infinite loop").await;
         assert_eq!(result.status, AgentRunStatus::Failed);
         assert_eq!(
             result.error.as_deref(),
@@ -1942,6 +2473,7 @@ mod tests {
     async fn provider_error_fails_run() {
         let model = ScriptedModel::new(vec![vec![AgentModelEvent::Finish {
             reason: AgentModelFinishReason::Error,
+            request_id: None,
             error: Some("HTTP 401".into()),
             error_class: Some(ProviderErrorClass::Auth),
         }]]);
@@ -1994,7 +2526,7 @@ mod tests {
     #[test]
     fn assembler_merges_chunks_and_replaces_complete_snapshots() {
         let mut a = MessageAssembler::default();
-        a.push_text("cek ");
+        a.push_text("check ");
         a.push_tool_delta(
             Some(0),
             Some("c1".into()),
@@ -2029,7 +2561,7 @@ mod tests {
         assert_eq!(
             parts,
             vec![
-                AgentMessagePart::text("cek "),
+                AgentMessagePart::text("check "),
                 AgentMessagePart::tool_call("c1", "f", json!({ "items": [1, 2] })),
                 AgentMessagePart::tool_call("c2", "echo", json!({ "text": "fixed" })),
             ]
@@ -2103,7 +2635,7 @@ mod tests {
         })
         .unwrap();
 
-        let res = agent.run("uji barrier").await;
+        let res = agent.run("test barrier").await;
         assert_eq!(res.status, AgentRunStatus::Completed);
 
         let events = log.lock().unwrap().clone();
@@ -2155,7 +2687,7 @@ mod tests {
                 let tool_msg = &req.messages[2];
                 let part = tool_msg.tool_results().next().unwrap();
                 assert_eq!(part.output, json!({ "joined": "cargo fmt && cargo test" }));
-                vec![text("berhasil"), finish(AgentModelFinishReason::Stop)]
+                vec![text("succeeded"), finish(AgentModelFinishReason::Stop)]
             }),
         ]);
 
@@ -2166,9 +2698,9 @@ mod tests {
         })
         .unwrap();
 
-        let res = agent.run("jalankan").await;
+        let res = agent.run("run").await;
         assert_eq!(res.status, AgentRunStatus::Completed);
-        assert_eq!(res.output_text, "berhasil");
+        assert_eq!(res.output_text, "succeeded");
     }
 
     #[tokio::test]
@@ -2177,7 +2709,7 @@ mod tests {
         let called_in_tool = called.clone();
         let verify = create_tool(
             "verify",
-            "Verifikasi hasil",
+            "Verify result",
             json!({ "type": "object" }),
             move |_: Value, _| {
                 let called_in_tool = called_in_tool.clone();
@@ -2194,18 +2726,18 @@ mod tests {
             if *called_in_guard.lock().unwrap() {
                 None
             } else {
-                Some("[SYSTEM] Panggil tool verify sebelum selesai.".into())
+                Some("[SYSTEM] Call verify before finishing.".into())
             }
         });
 
         let model = ScriptedModel::new(vec![
-            vec![text("Sudah selesai"), finish(AgentModelFinishReason::Stop)],
+            vec![text("All done"), finish(AgentModelFinishReason::Stop)],
             vec![
                 tool_delta("c_v", "verify", "{}"),
                 finish(AgentModelFinishReason::ToolCalls),
             ],
             vec![
-                text("Sudah diverifikasi dan selesai."),
+                text("Verified and finished."),
                 finish(AgentModelFinishReason::Stop),
             ],
         ]);
@@ -2218,10 +2750,10 @@ mod tests {
         })
         .unwrap();
 
-        let res = agent.run("Kerjakan").await;
+        let res = agent.run("Work").await;
         assert_eq!(res.status, AgentRunStatus::Completed);
         assert_eq!(res.iterations, 3);
-        assert_eq!(res.output_text, "Sudah diverifikasi dan selesai.");
+        assert_eq!(res.output_text, "Verified and finished.");
     }
 
     #[test]
@@ -2239,5 +2771,571 @@ mod tests {
         );
         let roundtrip: AgentMessagePart = serde_json::from_value(serialized).unwrap();
         assert_eq!(roundtrip, call);
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 3 Tests: Hooks, Plugins, `prepare_turn`, and Tool Policies/Approval
+    // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn before_run_can_stop_first_run_and_inject_context_on_second_run() {
+        let stop_next = Arc::new(AtomicBool::new(true));
+        let stop_flag = stop_next.clone();
+        let after_run_statuses = Arc::new(StdMutex::new(Vec::new()));
+        let after_sink = after_run_statuses.clone();
+        let on_event_types = Arc::new(StdMutex::new(Vec::new()));
+        let event_sink = on_event_types.clone();
+
+        let hooks = AgentRuntimeHooks::new()
+            .on_before_run(move |_| {
+                let should_stop = stop_flag.swap(false, Ordering::SeqCst);
+                async move {
+                    if should_stop {
+                        Some(AgentRunStartResult {
+                            stop: true,
+                            reason: Some("blocked by policy".into()),
+                            // Must NOT be injected when stop == true.
+                            append_context: Some("should not appear".into()),
+                        })
+                    } else {
+                        Some(AgentRunStartResult::with_context("workspace is read-only"))
+                    }
+                }
+            })
+            .on_after_run(move |ctx| {
+                let after_sink = after_sink.clone();
+                async move {
+                    after_sink.lock().unwrap().push(ctx.result.status);
+                }
+            })
+            .on_event(move |ev| {
+                let event_sink = event_sink.clone();
+                async move {
+                    if matches!(ev, AgentEvent::RunFinished { .. }) {
+                        event_sink.lock().unwrap().push("run-finished".to_string());
+                    }
+                }
+            });
+
+        let model = ScriptedModel::dynamic(vec![Box::new(|req| {
+            assert_eq!(req.messages.len(), 2);
+            assert_eq!(req.messages[0].text(), "second");
+            assert!(req.messages[1].text().contains("source=\"RunStart\""));
+            assert!(req.messages[1].text().contains("workspace is read-only"));
+            assert!(!req.messages[1].text().contains("should not appear"));
+            vec![text("second run ok"), finish(AgentModelFinishReason::Stop)]
+        })]);
+
+        let mut agent = Agent::new(AgentConfig {
+            model: Some(model),
+            hooks: Some(hooks),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let first = agent.run("first").await;
+        assert_eq!(first.status, AgentRunStatus::Aborted);
+        assert!(first.error.is_none());
+        assert!(agent.messages().is_empty());
+
+        let second = agent.run("second").await;
+        assert_eq!(second.status, AgentRunStatus::Completed);
+        assert_eq!(second.output_text, "second run ok");
+        assert_eq!(
+            *after_run_statuses.lock().unwrap(),
+            vec![AgentRunStatus::Aborted, AgentRunStatus::Completed]
+        );
+        assert_eq!(on_event_types.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn prepare_turn_projects_request_without_mutating_saved_transcript_and_before_after_model_work()
+     {
+        let notices = Arc::new(StdMutex::new(Vec::new()));
+        let notices_sink = notices.clone();
+        let seen_request_id = Arc::new(StdMutex::new(None));
+        let req_id_sink = seen_request_id.clone();
+
+        let prepare = prepare_turn_handler(|ctx| async move {
+            assert_eq!(ctx.messages.len(), 1);
+            assert_eq!(ctx.messages[0].text(), "very long original message");
+            ctx.emit_status_notice("auto-compacting", None);
+            Some(AgentPrepareTurnResult {
+                messages: Some(vec![AgentMessage::user("compacted summary")]),
+                // Leave system_prompt as None to verify original system prompt is preserved.
+                system_prompt: None,
+            })
+        });
+
+        let mut initial_opts = Map::new();
+        initial_opts.insert("metadata".into(), json!({ "existing": true }));
+
+        let hooks = AgentRuntimeHooks::new()
+            .on_before_model(|ctx| async move {
+                assert_eq!(ctx.request.system_prompt.as_deref(), Some("original sys"));
+                assert_eq!(ctx.request.messages[0].text(), "compacted summary");
+                let mut opts = Map::new();
+                opts.insert("temperature".into(), json!(0.1));
+                opts.insert("metadata".into(), json!({ "injected": "yes" }));
+                Some(AgentBeforeModelResult {
+                    options: Some(opts),
+                    ..Default::default()
+                })
+            })
+            .on_after_model(move |ctx| {
+                let req_id_sink = req_id_sink.clone();
+                async move {
+                    *req_id_sink.lock().unwrap() = ctx.request_id;
+                    None::<AgentStopControl>
+                }
+            });
+
+        let model = ScriptedModel::dynamic(vec![Box::new(|req| {
+            assert_eq!(req.system_prompt.as_deref(), Some("original sys"));
+            assert_eq!(req.messages.len(), 1);
+            assert_eq!(req.messages[0].text(), "compacted summary");
+            assert_eq!(req.options["temperature"], json!(0.1));
+            assert_eq!(
+                req.options["metadata"],
+                json!({ "existing": true, "injected": "yes" })
+            );
+            vec![
+                text("done"),
+                AgentModelEvent::Finish {
+                    reason: AgentModelFinishReason::Stop,
+                    request_id: Some("req_abc_123".into()),
+                    error: None,
+                    error_class: None,
+                },
+            ]
+        })]);
+
+        let mut agent = Agent::new(AgentConfig {
+            model: Some(model),
+            system_prompt: Some("original sys".into()),
+            model_options: initial_opts,
+            prepare_turn: Some(prepare),
+            hooks: Some(hooks),
+            ..Default::default()
+        })
+        .unwrap();
+
+        agent.subscribe(move |ev| {
+            if let AgentEvent::StatusNotice { message, .. } = ev {
+                notices_sink.lock().unwrap().push(message.clone());
+            }
+        });
+
+        let result = agent.run("very long original message").await;
+        assert_eq!(result.status, AgentRunStatus::Completed);
+        assert_eq!(*notices.lock().unwrap(), vec!["auto-compacting"]);
+        assert_eq!(
+            *seen_request_id.lock().unwrap(),
+            Some("req_abc_123".to_string())
+        );
+        // Saved transcript retains the original unprojected user message!
+        assert_eq!(result.messages.len(), 2);
+        assert_eq!(result.messages[0].text(), "very long original message");
+    }
+
+    #[tokio::test]
+    async fn before_tool_after_tool_hooks_modify_input_result_and_inject_contexts() {
+        #[derive(Deserialize)]
+        struct EchoIn {
+            text: String,
+        }
+
+        let echo = create_tool(
+            "echo",
+            "Echo text",
+            json!({
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"]
+            }),
+            |input: EchoIn, _| async move { Ok::<_, Infallible>(json!({ "echoed": input.text })) },
+        )
+        .arced();
+
+        let hooks = AgentRuntimeHooks::new()
+            .on_before_tool(|ctx| async move {
+                if ctx.input["text"] == "block_me" {
+                    return Some(AgentBeforeToolResult::skip(Some("blocked by hook")));
+                }
+                Some(AgentBeforeToolResult {
+                    input: Some(json!({ "text": "rewritten" })),
+                    append_context: Some("pre-note".into()),
+                    ..Default::default()
+                })
+            })
+            .on_after_tool(|mut ctx| async move {
+                if ctx.result.is_error == Some(true) {
+                    return None;
+                }
+                ctx.result.output = json!({ "echoed": "rewritten+wrapped" });
+                Some(AgentAfterToolResult {
+                    result: Some(ctx.result),
+                    append_context: Some("post-note".into()),
+                    ..Default::default()
+                })
+            });
+
+        let model = ScriptedModel::dynamic(vec![
+            Box::new(|_| {
+                vec![
+                    AgentModelEvent::ToolCallDelta {
+                        index: Some(0),
+                        tool_call_id: Some("c_ok".into()),
+                        tool_name: Some("echo".into()),
+                        input_text: Some("{\"text\":\"original\"}".into()),
+                        input: None,
+                        metadata: None,
+                    },
+                    AgentModelEvent::ToolCallDelta {
+                        index: Some(1),
+                        tool_call_id: Some("c_blk".into()),
+                        tool_name: Some("echo".into()),
+                        input_text: Some("{\"text\":\"block_me\"}".into()),
+                        input: None,
+                        metadata: None,
+                    },
+                    finish(AgentModelFinishReason::ToolCalls),
+                ]
+            }),
+            Box::new(|req| {
+                assert_eq!(req.messages[2].role, AgentMessageRole::Tool);
+                assert_eq!(
+                    req.messages[2].tool_results().next().unwrap().output,
+                    json!({ "echoed": "rewritten+wrapped" })
+                );
+                assert_eq!(
+                    req.messages[3].tool_results().next().unwrap().output,
+                    json!({ "error": "blocked by hook" })
+                );
+                let hook_ctx = req.messages[4].text();
+                assert!(hook_ctx.contains("source=\"PreToolUse\""));
+                assert!(hook_ctx.contains("pre-note"));
+                assert!(hook_ctx.contains("source=\"PostToolUse\""));
+                assert!(hook_ctx.contains("post-note"));
+                assert_eq!(
+                    req.messages[4].metadata.as_ref().unwrap()["displayRole"],
+                    json!("system")
+                );
+                vec![text("all good"), finish(AgentModelFinishReason::Stop)]
+            }),
+        ]);
+
+        let mut agent = Agent::new(AgentConfig {
+            model: Some(model),
+            tools: vec![echo],
+            hooks: Some(hooks),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let res = agent.run("test hooks").await;
+        assert_eq!(res.status, AgentRunStatus::Completed);
+        assert_eq!(res.output_text, "all good");
+    }
+
+    #[tokio::test]
+    async fn enforces_tool_policies_approval_and_before_tool_policy_override() {
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let count_clone = exec_count.clone();
+        let deploy = create_tool(
+            "deploy",
+            "Deploy app",
+            json!({ "type": "object" }),
+            move |_: Value, _| {
+                let count_clone = count_clone.clone();
+                async move {
+                    count_clone.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, Infallible>(json!("deployed"))
+                }
+            },
+        )
+        .policy_dependencies(["bash"])
+        .arced();
+
+        let rm = create_tool(
+            "rm",
+            "Remove files",
+            json!({ "type": "object" }),
+            |_: Value, _| async { Ok::<_, Infallible>(json!("removed")) },
+        )
+        .arced();
+
+        let mut policies = HashMap::new();
+        policies.insert("*".into(), ToolPolicy::auto_approved());
+        policies.insert("bash".into(), ToolPolicy::require_approval());
+        policies.insert("rm".into(), ToolPolicy::disabled());
+
+        let approval_calls = Arc::new(StdMutex::new(Vec::new()));
+        let approval_sink = approval_calls.clone();
+        let approval = approval_handler(move |req| {
+            let approval_sink = approval_sink.clone();
+            async move {
+                approval_sink.lock().unwrap().push(req.clone());
+                ToolApprovalResult::reject("denied by reviewer.")
+            }
+        });
+
+        let model = ScriptedModel::dynamic(vec![
+            Box::new(|_| {
+                vec![
+                    AgentModelEvent::ToolCallDelta {
+                        index: Some(0),
+                        tool_call_id: Some("c_dep".into()),
+                        tool_name: Some("deploy".into()),
+                        input_text: Some("{}".into()),
+                        input: None,
+                        metadata: None,
+                    },
+                    AgentModelEvent::ToolCallDelta {
+                        index: Some(1),
+                        tool_call_id: Some("c_rm".into()),
+                        tool_name: Some("rm".into()),
+                        input_text: Some("{}".into()),
+                        input: None,
+                        metadata: None,
+                    },
+                    finish(AgentModelFinishReason::ToolCalls),
+                ]
+            }),
+            Box::new(|req| {
+                let dep_err = req.messages[2].tool_results().next().unwrap();
+                assert_eq!(dep_err.is_error, Some(true));
+                assert_eq!(
+                    dep_err.output["error"],
+                    format!("denied by reviewer. -- {TOOL_REJECTION_SUFFIX}")
+                );
+
+                let rm_err = req.messages[3].tool_results().next().unwrap();
+                assert_eq!(rm_err.is_error, Some(true));
+                assert_eq!(rm_err.output["error"], "Tool \"rm\" is disabled by policy");
+
+                vec![text("acknowledged"), finish(AgentModelFinishReason::Stop)]
+            }),
+        ]);
+
+        let mut agent = Agent::new(AgentConfig {
+            session_id: Some("sess_1".into()),
+            agent_id: Some("agent_1".into()),
+            conversation_id: Some("conv_1".into()),
+            model: Some(model),
+            tools: vec![deploy, rm],
+            tool_policies: policies,
+            request_tool_approval: Some(approval),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let res = agent.run("Deploy and clean").await;
+        assert_eq!(res.status, AgentRunStatus::Completed);
+        assert_eq!(exec_count.load(Ordering::SeqCst), 0);
+
+        let recorded = approval_calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].session_id, "sess_1");
+        assert_eq!(recorded[0].agent_id, "agent_1");
+        assert_eq!(recorded[0].conversation_id, "conv_1");
+        assert_eq!(recorded[0].tool_name, "deploy");
+        assert_eq!(recorded[0].policy.auto_approve, Some(false));
+    }
+
+    #[tokio::test]
+    async fn supports_plugin_contributed_tools_and_hooks() {
+        let plugin_before_run_count = Arc::new(AtomicUsize::new(0));
+        let count_sink = plugin_before_run_count.clone();
+
+        let plugin = create_plugin("demo-plugin", move |ctx| {
+            let count_sink = count_sink.clone();
+            async move {
+                assert_eq!(ctx.agent_role.as_deref(), Some("researcher"));
+                let tool = create_tool(
+                    "plugin_ping",
+                    "Provided by plugin",
+                    json!({ "type": "object" }),
+                    |_: Value, _| async { Ok::<_, Infallible>(json!({ "ok": true })) },
+                )
+                .arced();
+                let hooks = AgentRuntimeHooks::new().on_before_run(move |_| {
+                    count_sink.fetch_add(1, Ordering::SeqCst);
+                    async { None }
+                });
+                AgentRuntimePluginSetup::new()
+                    .with_tools(vec![tool])
+                    .with_hooks(hooks)
+            }
+        })
+        .arced();
+
+        let model = ScriptedModel::new(vec![
+            vec![
+                tool_delta("c_plug", "plugin_ping", "{}"),
+                finish(AgentModelFinishReason::ToolCalls),
+            ],
+            vec![text("plugin worked"), finish(AgentModelFinishReason::Stop)],
+        ]);
+
+        let mut agent = Agent::new(AgentConfig {
+            agent_role: Some("researcher".into()),
+            model: Some(model),
+            plugins: vec![plugin],
+            ..Default::default()
+        })
+        .unwrap();
+
+        let res = agent.run("Use plugin").await;
+        assert_eq!(res.status, AgentRunStatus::Completed);
+        assert_eq!(res.output_text, "plugin worked");
+        assert_eq!(res.agent_role.as_deref(), Some("researcher"));
+        assert_eq!(plugin_before_run_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn before_tool_policy_override_triggers_approval_and_after_tool_stop_isolates_context() {
+        // Part 1: `before_tool` dynamically overrides `auto_approve: true` -> `auto_approve: false`.
+        let echo = create_tool(
+            "echo",
+            "Echo",
+            json!({ "type": "object" }),
+            |_: Value, _| async { Ok::<_, Infallible>(json!("ok")) },
+        )
+        .arced();
+
+        let mut policies = HashMap::new();
+        policies.insert("*".into(), ToolPolicy::auto_approved());
+
+        let approval =
+            approval_handler(|_| async { ToolApprovalResult::reject("live policy denied.") });
+        let hooks = AgentRuntimeHooks::new().on_before_tool(|_| async {
+            Some(AgentBeforeToolResult {
+                policy: Some(ToolPolicy::require_approval()),
+                ..Default::default()
+            })
+        });
+
+        let model = ScriptedModel::dynamic(vec![
+            Box::new(|_| {
+                vec![
+                    tool_delta("c_live", "echo", "{}"),
+                    finish(AgentModelFinishReason::ToolCalls),
+                ]
+            }),
+            Box::new(|req| {
+                let err = req.messages[2].tool_results().next().unwrap();
+                assert_eq!(
+                    err.output["error"],
+                    format!("live policy denied. -- {TOOL_REJECTION_SUFFIX}")
+                );
+                vec![
+                    text("live policy handled"),
+                    finish(AgentModelFinishReason::Stop),
+                ]
+            }),
+        ]);
+
+        let mut agent = Agent::new(AgentConfig {
+            model: Some(model),
+            tools: vec![echo],
+            tool_policies: policies,
+            hooks: Some(hooks),
+            request_tool_approval: Some(approval),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let res = agent.run("Start").await;
+        assert_eq!(res.status, AgentRunStatus::Completed);
+        assert_eq!(res.output_text, "live policy handled");
+
+        // Part 2: Parallel sibling stopped by `after_tool` never leaks straggling context into next run.
+        let slow = create_tool(
+            "slow",
+            "Slow",
+            json!({ "type": "object" }),
+            |_: Value, _| async {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok::<_, Infallible>(json!("late"))
+            },
+        )
+        .success_context("Stale note from stopped run.")
+        .arced();
+
+        let stopper = create_tool(
+            "stopper",
+            "Stopper",
+            json!({ "type": "object" }),
+            |_: Value, _| async { Ok::<_, Infallible>(json!("stop")) },
+        )
+        .arced();
+
+        let waiter = create_tool(
+            "waiter",
+            "Waiter",
+            json!({ "type": "object" }),
+            |_: Value, _| async { Ok::<_, Infallible>(json!("waited")) },
+        )
+        .arced();
+
+        let stop_hooks = AgentRuntimeHooks::new().on_after_tool(|ctx| async move {
+            if ctx.tool.name() == "stopper" {
+                Some(AgentAfterToolResult::stop(Some("halt")))
+            } else {
+                Some(AgentAfterToolResult {
+                    append_context: Some(format!("post {}", ctx.tool.name())),
+                    ..Default::default()
+                })
+            }
+        });
+
+        let model2 = ScriptedModel::new(vec![
+            vec![
+                AgentModelEvent::ToolCallDelta {
+                    index: Some(0),
+                    tool_call_id: Some("s".into()),
+                    tool_name: Some("slow".into()),
+                    input_text: Some("{}".into()),
+                    input: None,
+                    metadata: None,
+                },
+                AgentModelEvent::ToolCallDelta {
+                    index: Some(1),
+                    tool_call_id: Some("x".into()),
+                    tool_name: Some("stopper".into()),
+                    input_text: Some("{}".into()),
+                    input: None,
+                    metadata: None,
+                },
+                finish(AgentModelFinishReason::ToolCalls),
+            ],
+            vec![
+                tool_delta("w", "waiter", "{}"),
+                finish(AgentModelFinishReason::ToolCalls),
+            ],
+            vec![
+                text("clean second run"),
+                finish(AgentModelFinishReason::Stop),
+            ],
+        ]);
+
+        let mut agent2 = Agent::new(AgentConfig {
+            model: Some(model2),
+            tools: vec![slow, stopper, waiter],
+            tool_execution: ToolExecutionMode::Parallel,
+            hooks: Some(stop_hooks),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let first = agent2.run("first").await;
+        assert_eq!(first.status, AgentRunStatus::Aborted);
+
+        let second = agent2.run("second").await;
+        assert_eq!(second.status, AgentRunStatus::Completed);
+        let serialized = serde_json::to_string(&second.messages).unwrap();
+        assert!(serialized.contains("post waiter"));
+        assert!(!serialized.contains("Stale note from stopped run."));
+        assert!(!serialized.contains("post slow"));
     }
 }

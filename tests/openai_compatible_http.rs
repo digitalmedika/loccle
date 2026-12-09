@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sontoloyo::{Agent, AgentConfig, AgentEvent, AgentRunStatus, ProviderErrorClass, create_tool};
+use sontoloyo::{
+    Agent, AgentConfig, AgentEvent, AgentRunStatus, AgentRuntimeHooks, ProviderErrorClass,
+    create_tool,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -48,7 +51,7 @@ async fn serve_sequence(
                 .unwrap()
                 .push(String::from_utf8_lossy(&buf).to_string());
             let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nX-Request-ID: req_mock_42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(response.as_bytes()).await.unwrap();
@@ -78,12 +81,23 @@ async fn streams_text_from_openai_compatible_server() {
     ]);
     let (base_url, captured) = serve_sequence(vec![("200 OK", "text/event-stream", body)]).await;
 
+    let seen_req_id = Arc::new(Mutex::new(None));
+    let req_id_sink = seen_req_id.clone();
+    let hooks = AgentRuntimeHooks::new().on_after_model(move |ctx| {
+        let req_id_sink = req_id_sink.clone();
+        async move {
+            *req_id_sink.lock().unwrap() = ctx.request_id;
+            None
+        }
+    });
+
     let mut agent = Agent::new(AgentConfig {
         provider_id: "openai-compatible".into(),
         model_id: "test-model".into(),
         api_key: Some("sk-test".into()),
         base_url: Some(base_url),
-        system_prompt: Some("Kamu ringkas.".into()),
+        system_prompt: Some("Be concise.".into()),
+        hooks: Some(hooks),
         ..Default::default()
     })
     .unwrap();
@@ -123,7 +137,11 @@ async fn streams_text_from_openai_compatible_server() {
     assert_eq!(parsed["stream"], true);
     assert_eq!(
         parsed["messages"][0],
-        json!({ "role": "system", "content": "Kamu ringkas." })
+        json!({ "role": "system", "content": "Be concise." })
+    );
+    assert_eq!(
+        *seen_req_id.lock().unwrap(),
+        Some("req_mock_42".to_string())
     );
 }
 

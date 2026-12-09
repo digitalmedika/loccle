@@ -53,6 +53,7 @@
 
 pub mod agent;
 pub mod error;
+pub mod hooks;
 pub mod llms;
 pub mod tool;
 pub mod types;
@@ -61,6 +62,17 @@ pub use agent::{
     AbortHandle, Agent, AgentConfig, AgentEventListener, AgentRuntime, SubscriptionId, create_agent,
 };
 pub use error::AgentError;
+pub use hooks::{
+    AfterModelHook, AfterRunHook, AfterToolHook, AgentAfterModelContext, AgentAfterRunContext,
+    AgentAfterToolContext, AgentAfterToolResult, AgentBeforeModelContext, AgentBeforeModelResult,
+    AgentBeforeToolContext, AgentBeforeToolResult, AgentPrepareTurnContext, AgentPrepareTurnResult,
+    AgentRunLifecycleContext, AgentRunStartResult, AgentRuntimeHooks, AgentRuntimePlugin,
+    AgentRuntimePluginContext, AgentRuntimePluginSetup, AgentStopControl, BeforeModelHook,
+    BeforeRunHook, BeforeToolHook, FunctionPlugin, OnEventHook, PrepareTurnHandler,
+    TOOL_REJECTION_SUFFIX, ToolApprovalHandler, ToolApprovalRequest, ToolApprovalResult,
+    ToolPolicy, USER_REJECTED_TOOL_REASON, approval_handler, create_plugin, prepare_turn_handler,
+    resolve_tool_policy, try_approval_handler,
+};
 pub use llms::{ProviderConfig, create_model};
 pub use tool::{
     AgentTool, AgentToolContext, FunctionTool, ToolError, create_tool,

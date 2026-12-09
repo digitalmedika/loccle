@@ -48,12 +48,19 @@ dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← 
 - [x] `lifecycle.completes_run` + `CompletionPolicy` (`require_completion_tool` & `completion_guard`).
 - [x] Contoh `examples/tools.rs` + unit & integration test HTTP SSE multi-turn.
 
-### Tahap 3 — Hooks & Plugins
-- `AgentRuntimeHooks`: `before_run`, `after_run`, `before_model`, `after_model`,
-  `before_tool`, `after_tool`, `on_event` (stop/skip/override input).
-- `AgentRuntimePlugin::setup` → kontribusi tools + hooks.
-- `prepare_turn` (proyeksi request tanpa mengubah transcript).
-- Tool policy & approval (`tool_policies`, `request_tool_approval`).
+### Tahap 3 — Hooks & Plugins ✅ selesai
+- [x] `AgentRuntimeHooks` (7 tahap): `before_run`, `after_run`, `before_model`, `after_model`
+      (termasuk HTTP `X-Request-ID`), `before_tool`, `after_tool`, `on_event` (mendukung
+      `stop` → `Aborted`, `skip`, override `input`/`result`/`options`/`policy`, & `append_context`
+      `<hook_context>`).
+- [x] `AgentRuntimePlugin::setup` + helper `create_plugin` → inisialisasi lazy satu kali untuk
+      kontribusi tools + hooks (dipertahankan lintas `restore()`).
+- [x] `prepare_turn` (`prepare_turn_handler`) → proyeksi `messages` & `system_prompt` per request
+      tanpa mengubah transcript tersimpan, lengkap dengan `emit_status_notice` (`StatusNotice`)
+      dan `previous_request_input_tokens`.
+- [x] Tool policy & approval: `ToolPolicy` (`enabled`, `auto_approve`), wildcard `"*"`, propagasi
+      `policy_dependencies`, `request_tool_approval` (`approval_handler`), dan `TOOL_REJECTION_SUFFIX`.
+- [x] Contoh `examples/hooks_and_plugins.rs` + unit & HTTP integration tests.
 
 ### Tahap 4 — Ketahanan (robustness)
 - Retry error provider yang transient (backoff, abortable delay).

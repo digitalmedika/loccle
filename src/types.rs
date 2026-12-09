@@ -318,6 +318,8 @@ pub enum AgentRunStatus {
 #[derive(Debug, Clone)]
 pub struct AgentRuntimeStateSnapshot {
     pub agent_id: String,
+    pub agent_role: Option<String>,
+    pub parent_agent_id: Option<String>,
     pub conversation_id: Option<String>,
     pub run_id: Option<String>,
     pub status: AgentRunStatus,
@@ -483,6 +485,8 @@ pub enum AgentModelEvent {
     },
     Finish {
         reason: AgentModelFinishReason,
+        /// HTTP `X-Request-ID` of the surfaced response, when exposed by the provider.
+        request_id: Option<String>,
         error: Option<String>,
         error_class: Option<ProviderErrorClass>,
     },
@@ -563,6 +567,11 @@ pub enum AgentEvent {
         tool_call_count: usize,
         snapshot: AgentRuntimeStateSnapshot,
     },
+    StatusNotice {
+        message: String,
+        metadata: Option<Map<String, Value>>,
+        snapshot: AgentRuntimeStateSnapshot,
+    },
     RunFinished {
         result: AgentRunResult,
         snapshot: AgentRuntimeStateSnapshot,
@@ -589,6 +598,7 @@ impl AgentEvent {
             | Self::ToolFinished { snapshot, .. }
             | Self::UsageUpdated { snapshot, .. }
             | Self::TurnFinished { snapshot, .. }
+            | Self::StatusNotice { snapshot, .. }
             | Self::RunFinished { snapshot, .. }
             | Self::RunFailed { snapshot, .. } => snapshot,
         }
@@ -602,6 +612,7 @@ impl AgentEvent {
 #[derive(Debug, Clone)]
 pub struct AgentRunResult {
     pub agent_id: String,
+    pub agent_role: Option<String>,
     pub run_id: String,
     /// `Completed`, `Aborted`, or `Failed`.
     pub status: AgentRunStatus,

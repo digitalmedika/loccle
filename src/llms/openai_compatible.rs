@@ -86,10 +86,21 @@ impl AgentModel for OpenAICompatibleModel {
             };
 
             let status = response.status();
+            let request_id = response
+                .headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             if !status.is_success() {
                 let text = response.text().await.unwrap_or_default();
                 let class = classify_http_error(status.as_u16(), &text);
-                yield error_finish(format!("Provider returned HTTP {status}: {}", text.trim()), class);
+                yield error_finish_with_id(
+                    format!("Provider returned HTTP {status}: {}", text.trim()),
+                    class,
+                    request_id,
+                );
                 return;
             }
 
@@ -122,7 +133,7 @@ impl AgentModel for OpenAICompatibleModel {
                             }
                         }
                         Err((msg, class)) => {
-                            yield error_finish(msg, class);
+                            yield error_finish_with_id(msg, class, request_id);
                             return;
                         }
                     }
@@ -134,6 +145,7 @@ impl AgentModel for OpenAICompatibleModel {
             }
             yield AgentModelEvent::Finish {
                 reason: state.finish_reason.unwrap_or(AgentModelFinishReason::Unknown),
+                request_id,
                 error: None,
                 error_class: None,
             };
@@ -381,8 +393,17 @@ fn parse_usage(usage: &Value) -> AgentUsage {
 }
 
 fn error_finish(error: String, class: ProviderErrorClass) -> AgentModelEvent {
+    error_finish_with_id(error, class, None)
+}
+
+fn error_finish_with_id(
+    error: String,
+    class: ProviderErrorClass,
+    request_id: Option<String>,
+) -> AgentModelEvent {
     AgentModelEvent::Finish {
         reason: AgentModelFinishReason::Error,
+        request_id,
         error: Some(error),
         error_class: Some(class),
     }
