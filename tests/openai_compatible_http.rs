@@ -2,12 +2,13 @@
 
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sontoloyo::{
-    Agent, AgentConfig, AgentEvent, AgentRunStatus, AgentRuntimeHooks, ProviderErrorClass,
-    create_tool,
+    Agent, AgentConfig, AgentEvent, AgentMessage, AgentPrepareTurnResult, AgentRunStatus,
+    AgentRuntimeHooks, ProviderErrorClass, create_tool, prepare_turn_handler,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -253,8 +254,104 @@ async fn http_401_fails_with_auth_class() {
         }
     });
 
-    let result = agent.run("Hai").await;
+    let result = agent.run("Hi").await;
     assert_eq!(result.status, AgentRunStatus::Failed);
     assert!(result.error.unwrap().contains("invalid api key"));
     assert_eq!(*class.lock().unwrap(), Some(ProviderErrorClass::Auth));
+}
+
+#[tokio::test]
+async fn retries_http_503_and_429_then_succeeds() {
+    let ok_sse = sse(&[
+        r#"{"choices":[{"delta":{"role":"assistant","content":"Resilient OK"}}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        "[DONE]",
+    ]);
+    let (base_url, captured) = serve_sequence(vec![
+        (
+            "503 Service Unavailable",
+            "application/json",
+            r#"{"error":{"message":"upstream overloaded"}}"#.into(),
+        ),
+        (
+            "429 Too Many Requests",
+            "application/json",
+            r#"{"error":{"message":"rate limit"}}"#.into(),
+        ),
+        ("200 OK", "text/event-stream", ok_sse),
+    ])
+    .await;
+
+    let mut agent = Agent::new(AgentConfig {
+        provider_id: "openai-compatible".into(),
+        model_id: "test-model".into(),
+        base_url: Some(base_url),
+        retry_base_delay: Some(Duration::from_millis(5)),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let result = agent.run("Hello").await;
+    assert_eq!(
+        result.status,
+        AgentRunStatus::Completed,
+        "{:?}",
+        result.error
+    );
+    assert_eq!(result.output_text, "Resilient OK");
+    assert_eq!(captured.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn recovers_from_http_400_context_length_exceeded_via_prepare_turn() {
+    let ok_sse = sse(&[
+        r#"{"choices":[{"delta":{"role":"assistant","content":"Compacted OK"}}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        "[DONE]",
+    ]);
+    let (base_url, captured) = serve_sequence(vec![
+        (
+            "400 Bad Request",
+            "application/json",
+            r#"{"error":{"code":"context_length_exceeded","message":"context window exceeded"}}"#
+                .into(),
+        ),
+        ("200 OK", "text/event-stream", ok_sse),
+    ])
+    .await;
+
+    let prepare = prepare_turn_handler(|ctx| async move {
+        if !ctx.overflow_recovery {
+            return None;
+        }
+        Some(AgentPrepareTurnResult {
+            messages: Some(vec![AgentMessage::user("short")]),
+            system_prompt: None,
+        })
+    });
+
+    let mut agent = Agent::new(AgentConfig {
+        provider_id: "openai-compatible".into(),
+        model_id: "test-model".into(),
+        base_url: Some(base_url),
+        prepare_turn: Some(prepare),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let result = agent
+        .run("a very long initial user prompt that triggers context overflow on the first request")
+        .await;
+    assert_eq!(
+        result.status,
+        AgentRunStatus::Completed,
+        "{:?}",
+        result.error
+    );
+    assert_eq!(result.output_text, "Compacted OK");
+
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let body2 = extract_json_body(&reqs[1]);
+    assert_eq!(body2["messages"][0]["content"], "short");
 }

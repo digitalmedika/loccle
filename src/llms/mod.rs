@@ -3,6 +3,7 @@
 //! `create_model` acts like `createGateway({ providerConfigs }).createAgentModel(...)`
 //! in Cline: turning a `providerId` and credentials into an `Arc<dyn AgentModel>`.
 
+pub mod error_classification;
 pub mod openai_compatible;
 pub mod sse;
 
@@ -12,6 +13,10 @@ use std::sync::Arc;
 use crate::error::AgentError;
 use crate::types::AgentModel;
 
+pub use error_classification::{
+    classify_http_error, classify_provider_error, classify_provider_error_value,
+    is_retryable_http_status, is_retryable_provider_error, is_retryable_provider_error_value,
+};
 pub use openai_compatible::OpenAICompatibleModel;
 
 pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";

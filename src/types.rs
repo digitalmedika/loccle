@@ -489,6 +489,9 @@ pub enum AgentModelEvent {
         request_id: Option<String>,
         error: Option<String>,
         error_class: Option<ProviderErrorClass>,
+        /// Whether the underlying provider error was transient and worth retrying.
+        /// When `None`, the agent loop classifies retryability from `error`.
+        error_retryable: Option<bool>,
     },
 }
 

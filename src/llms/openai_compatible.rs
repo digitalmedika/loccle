@@ -10,6 +10,10 @@ use futures::stream::BoxStream;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 
+use super::error_classification::{
+    classify_http_error, classify_provider_error_value, is_retryable_http_status,
+    is_retryable_provider_error_value,
+};
 use super::sse::SseParser;
 use crate::error::AgentError;
 use crate::types::{
@@ -80,7 +84,12 @@ impl AgentModel for OpenAICompatibleModel {
             let response = match req.send().await {
                 Ok(r) => r,
                 Err(e) => {
-                    yield error_finish(format!("Provider request failed: {e}"), ProviderErrorClass::Unknown);
+                    yield error_finish_full(
+                        format!("Provider request failed: {e}"),
+                        ProviderErrorClass::Unknown,
+                        None,
+                        Some(true),
+                    );
                     return;
                 }
             };
@@ -94,12 +103,15 @@ impl AgentModel for OpenAICompatibleModel {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             if !status.is_success() {
+                let code = status.as_u16();
                 let text = response.text().await.unwrap_or_default();
-                let class = classify_http_error(status.as_u16(), &text);
-                yield error_finish_with_id(
+                let class = classify_http_error(code, &text);
+                let retryable = is_retryable_http_status(code);
+                yield error_finish_full(
                     format!("Provider returned HTTP {status}: {}", text.trim()),
                     class,
                     request_id,
+                    Some(retryable),
                 );
                 return;
             }
@@ -113,7 +125,12 @@ impl AgentModel for OpenAICompatibleModel {
                 let payloads = match bytes.next().await {
                     Some(Ok(chunk)) => parser.push(&chunk),
                     Some(Err(e)) => {
-                        yield error_finish(format!("Provider stream interrupted: {e}"), ProviderErrorClass::Unknown);
+                        yield error_finish_full(
+                            format!("Provider stream interrupted: {e}"),
+                            ProviderErrorClass::Unknown,
+                            request_id,
+                            Some(true),
+                        );
                         return;
                     }
                     None => {
@@ -132,8 +149,8 @@ impl AgentModel for OpenAICompatibleModel {
                                 yield ev;
                             }
                         }
-                        Err((msg, class)) => {
-                            yield error_finish_with_id(msg, class, request_id);
+                        Err((msg, class, retryable)) => {
+                            yield error_finish_full(msg, class, request_id, Some(retryable));
                             return;
                         }
                     }
@@ -148,6 +165,7 @@ impl AgentModel for OpenAICompatibleModel {
                 request_id,
                 error: None,
                 error_class: None,
+                error_retryable: None,
             };
         };
         stream.boxed()
@@ -279,7 +297,7 @@ impl ChunkState {
     pub(crate) fn handle_payload(
         &mut self,
         payload: &str,
-    ) -> Result<Vec<AgentModelEvent>, (String, ProviderErrorClass)> {
+    ) -> Result<Vec<AgentModelEvent>, (String, ProviderErrorClass, bool)> {
         let chunk: Value = match serde_json::from_str(payload) {
             Ok(v) => v,
             // Ignore non-JSON payloads (e.g. keep-alive frames).
@@ -292,8 +310,9 @@ impl ChunkState {
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(|| err.to_string());
-            let class = classify_error_message(&msg, err.get("code").and_then(Value::as_str));
-            return Err((msg, class));
+            let class = classify_provider_error_value(err);
+            let retryable = is_retryable_provider_error_value(err);
+            return Err((msg, class, retryable));
         }
 
         let mut events = Vec::new();
@@ -392,47 +411,18 @@ fn parse_usage(usage: &Value) -> AgentUsage {
     }
 }
 
-fn error_finish(error: String, class: ProviderErrorClass) -> AgentModelEvent {
-    error_finish_with_id(error, class, None)
-}
-
-fn error_finish_with_id(
+fn error_finish_full(
     error: String,
     class: ProviderErrorClass,
     request_id: Option<String>,
+    retryable: Option<bool>,
 ) -> AgentModelEvent {
     AgentModelEvent::Finish {
         reason: AgentModelFinishReason::Error,
         request_id,
         error: Some(error),
         error_class: Some(class),
-    }
-}
-
-fn classify_http_error(status: u16, body: &str) -> ProviderErrorClass {
-    if status == 401 || status == 403 {
-        return ProviderErrorClass::Auth;
-    }
-    let code = serde_json::from_str::<Value>(body).ok().and_then(|v| {
-        v.pointer("/error/code")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    });
-    classify_error_message(body, code.as_deref())
-}
-
-fn classify_error_message(message: &str, code: Option<&str>) -> ProviderErrorClass {
-    if code == Some("context_length_exceeded") {
-        return ProviderErrorClass::ContextWindowExceeded;
-    }
-    let lower = message.to_lowercase();
-    if lower.contains("context_length_exceeded")
-        || lower.contains("maximum context length")
-        || lower.contains("context window")
-    {
-        ProviderErrorClass::ContextWindowExceeded
-    } else {
-        ProviderErrorClass::Unknown
+        error_retryable: retryable,
     }
 }
 
@@ -559,7 +549,11 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err,
-            ("too long".into(), ProviderErrorClass::ContextWindowExceeded)
+            (
+                "too long".into(),
+                ProviderErrorClass::ContextWindowExceeded,
+                false
+            )
         );
     }
 

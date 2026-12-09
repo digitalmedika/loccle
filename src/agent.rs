@@ -1,9 +1,9 @@
 //! Stateless agent loop (equivalent to `@cline/agents` `AgentRuntime`).
 //!
-//! Stages 1–3: conversation loop, full tool calling (sequential & parallel execution,
-//! tool timeouts, streaming progress, invalid JSON recovery, `success_context`,
-//! `lifecycle.completes_run` & `CompletionPolicy`), 7-stage lifecycle hooks, plugins,
-//! `prepare_turn` request projection, and tool policies & approval callbacks.
+//! Stages 1–4: conversation loop, full tool calling, 7-stage lifecycle hooks, plugins,
+//! `prepare_turn` request projection, tool policies & approval, transient provider error
+//! retries with abortable exponential backoff, context-window overflow & two-tier
+//! `max-tokens` recovery, single `unknown`-finish continuation, and live user steering.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -20,11 +20,12 @@ use crate::hooks::{
     AfterModelHook, AfterRunHook, AfterToolHook, AgentAfterModelContext, AgentAfterRunContext,
     AgentAfterToolContext, AgentBeforeModelContext, AgentBeforeToolContext,
     AgentPrepareTurnContext, AgentRunLifecycleContext, AgentRuntimeHooks, AgentRuntimePlugin,
-    AgentRuntimePluginContext, BeforeModelHook, BeforeRunHook, BeforeToolHook, OnEventHook,
-    PrepareTurnHandler, StatusNoticeEmitter, TOOL_REJECTION_SUFFIX, ToolApprovalHandler,
-    ToolApprovalRequest, ToolApprovalResult, ToolPolicy, resolve_tool_policy,
+    AgentRuntimePluginContext, BeforeModelHook, BeforeRunHook, BeforeToolHook,
+    ConsumePendingUserMessageHandler, OnEventHook, PrepareTurnHandler, StatusNoticeEmitter,
+    TOOL_REJECTION_SUFFIX, ToolApprovalHandler, ToolApprovalRequest, ToolApprovalResult,
+    ToolPolicy, resolve_tool_policy,
 };
-use crate::llms::{self, ProviderConfig};
+use crate::llms::{self, ProviderConfig, classify_provider_error, is_retryable_provider_error};
 use crate::tool::{
     AgentTool, AgentToolContext, normalize_json_like_strings_for_schema,
     normalize_tool_input_schema,
@@ -37,10 +38,32 @@ use crate::types::{
     ToolExecutionMode, create_uid, now_millis,
 };
 
-const CONTENT_FILTER_EMPTY_TURN_MESSAGE: &str =
-    "Model response was blocked by the provider's content filter";
-const MAX_TOKENS_INCOMPLETE_TURN_MESSAGE: &str =
-    "Model response was cut off because it reached the output token limit";
+// =============================================================================
+// Recovery & retry constants (matching `@cline/agents/src/agent-runtime.ts`)
+// =============================================================================
+
+pub const CONTENT_FILTER_EMPTY_TURN_MESSAGE: &str = "Model returned no content because the response was blocked by a content filter. Retrying is unlikely to help — try rephrasing the request.";
+
+pub const MAX_TOKENS_INCOMPLETE_TURN_MESSAGE: &str =
+    "Model reached the maximum output token limit before completing the turn";
+
+pub const MAX_TOKENS_RECOVERY_LIMIT: u32 = 3;
+
+pub const MAX_TOKENS_RECOVERY_NUDGE: &str = "Your previous response was cut off because it reached the model's output-token limit before finishing. Keep responses concise: take one small step at a time, avoid long explanations, and write large files or command output in smaller chunks across multiple tool calls.";
+
+pub const PROVIDER_ERROR_MAX_RETRIES: u32 = 3;
+pub const PROVIDER_ERROR_RETRY_BASE_DELAY_MS: u64 = 1_000;
+pub const PROVIDER_ERROR_RETRY_MAX_DELAY_MS: u64 = 15_000;
+
+pub const CONTEXT_WINDOW_OVERFLOW_NOTHING_TO_COMPACT_MESSAGE: &str = "The request exceeds the model's context window and there is no conversation history to compact — the system prompt, tools, and current input alone are too large. Reduce attached content or switch to a model with a larger context window.";
+
+pub const CONTEXT_WINDOW_OVERFLOW_RECOVERY_FAILED_MESSAGE: &str = "The conversation still exceeds the model's context window after compacting it. Start a new session or switch to a model with a larger context window.";
+
+pub const CONTEXT_WINDOW_OVERFLOW_NO_RECOVERY_MESSAGE: &str = "The conversation exceeds the model's context window. Compact the conversation, start a new session, or switch to a model with a larger context window.";
+
+const UNKNOWN_FINISH_CONTINUATION_REMINDER: &str =
+    "Previous turn ended unexpectedly. Continue from where you left off.";
+
 const TOOL_CALL_DELTA_INTERVAL: Duration = Duration::from_secs(1);
 
 pub type AgentEventListener = Arc<dyn Fn(&AgentEvent) + Send + Sync>;
@@ -90,6 +113,10 @@ pub struct AgentConfig {
     pub request_tool_approval: Option<ToolApprovalHandler>,
     /// Host-owned request projection callback invoked before each model call.
     pub prepare_turn: Option<PrepareTurnHandler>,
+    /// Host callback invoked before each model call to dequeue a live user steering message.
+    pub consume_pending_user_message: Option<ConsumePendingUserMessageHandler>,
+    /// Optional base delay for transient provider-error retry backoff (defaults to 1,000ms).
+    pub retry_base_delay: Option<Duration>,
     /// Run completion policy (`require_completion_tool`, `completion_guard`).
     pub completion_policy: Option<CompletionPolicy>,
     /// Extra metadata forwarded to `AgentToolContext::metadata`.
@@ -110,6 +137,32 @@ pub struct AbortHandle {
 impl AbortHandle {
     /// Cancel the active run. No-op if no run is in progress.
     pub fn abort(&self) {
+        if let Some(token) = self.current.lock().unwrap().as_ref() {
+            token.cancel();
+        }
+    }
+
+    fn start(&self) -> CancellationToken {
+        let token = CancellationToken::new();
+        *self.current.lock().unwrap() = Some(token.clone());
+        token
+    }
+
+    fn clear(&self) {
+        *self.current.lock().unwrap() = None;
+    }
+}
+
+/// Handle for interrupting only the current model stream so a queued user steering
+/// message can be consumed immediately (running tools finish normally).
+#[derive(Clone, Default)]
+pub struct SteerHandle {
+    current: Arc<Mutex<Option<CancellationToken>>>,
+}
+
+impl SteerHandle {
+    /// Interrupt the in-flight model generation stream, if any.
+    pub fn notify_pending_user_message(&self) {
         if let Some(token) = self.current.lock().unwrap().as_ref() {
             token.cancel();
         }
@@ -226,18 +279,22 @@ struct State {
     last_request_input_tokens: u64,
     last_error: Option<String>,
     last_error_class: Option<ProviderErrorClass>,
+    last_error_retryable: Option<bool>,
 }
 
 /// Reason a run stopped before normal completion.
 enum Stop {
     Aborted,
     Controlled(Option<String>),
+    /// Terminal context-window overflow failure carrying an actionable error message.
+    Overflow(String),
     Failed(String),
 }
 
 struct GeneratedTurn {
     message: AgentMessage,
     finish_reason: AgentModelFinishReason,
+    interrupted: bool,
 }
 
 struct PreparedToolExecution {
@@ -269,6 +326,8 @@ pub struct Agent {
     tool_policies: HashMap<String, ToolPolicy>,
     request_tool_approval_fn: Option<ToolApprovalHandler>,
     prepare_turn_fn: Option<PrepareTurnHandler>,
+    consume_pending_user_message_fn: Option<ConsumePendingUserMessageHandler>,
+    retry_base_delay: Duration,
     completion_policy: Option<CompletionPolicy>,
     tool_context_metadata: Option<Map<String, Value>>,
     cwd: Option<PathBuf>,
@@ -276,7 +335,11 @@ pub struct Agent {
     listeners: Arc<Mutex<Vec<ListenerEntry>>>,
     next_subscription: u64,
     abort: AbortHandle,
+    steer: SteerHandle,
     pending_hook_contexts: Vec<String>,
+    overflow_recovery_attempted: bool,
+    max_tokens_recovery_attempted: bool,
+    max_tokens_recovery_count: u32,
     state: State,
 }
 
@@ -319,6 +382,9 @@ impl Agent {
             .filter(|s| !s.is_empty());
 
         let initialized = config.plugins.is_empty();
+        let retry_base_delay = config
+            .retry_base_delay
+            .unwrap_or_else(|| Duration::from_millis(PROVIDER_ERROR_RETRY_BASE_DELAY_MS));
 
         Ok(Self {
             model,
@@ -335,6 +401,8 @@ impl Agent {
             tool_policies: config.tool_policies,
             request_tool_approval_fn: config.request_tool_approval,
             prepare_turn_fn: config.prepare_turn,
+            consume_pending_user_message_fn: config.consume_pending_user_message,
+            retry_base_delay,
             completion_policy: config.completion_policy,
             tool_context_metadata: config.tool_context_metadata,
             cwd: config.cwd,
@@ -342,7 +410,11 @@ impl Agent {
             listeners: Arc::new(Mutex::new(Vec::new())),
             next_subscription: 0,
             abort: AbortHandle::default(),
+            steer: SteerHandle::default(),
             pending_hook_contexts: Vec::new(),
+            overflow_recovery_attempted: false,
+            max_tokens_recovery_attempted: false,
+            max_tokens_recovery_count: 0,
             state: State {
                 agent_id: config.agent_id.unwrap_or_else(|| create_uid("agent")),
                 agent_role: config.agent_role,
@@ -356,6 +428,7 @@ impl Agent {
                 last_request_input_tokens: 0,
                 last_error: None,
                 last_error_class: None,
+                last_error_retryable: None,
             },
         })
     }
@@ -411,6 +484,17 @@ impl Agent {
         self.abort.abort();
     }
 
+    /// Cloneable handle that can be used from another task to interrupt only the
+    /// active model stream when a steering user message is queued.
+    pub fn steer_handle(&self) -> SteerHandle {
+        self.steer.clone()
+    }
+
+    /// Interrupt only the current model request; running tools finish normally.
+    pub fn notify_pending_user_message(&self) {
+        self.steer.notify_pending_user_message();
+    }
+
     pub fn snapshot(&self) -> AgentRuntimeStateSnapshot {
         AgentRuntimeStateSnapshot {
             agent_id: self.state.agent_id.clone(),
@@ -441,10 +525,18 @@ impl Agent {
         self.state.pending_tool_calls.clear();
         self.state.usage = AgentUsage::default();
         self.state.last_request_input_tokens = 0;
+        self.reset_last_error();
+        self.pending_hook_contexts.clear();
+        self.overflow_recovery_attempted = false;
+        self.max_tokens_recovery_attempted = false;
+        self.max_tokens_recovery_count = 0;
+        self.state.messages = messages;
+    }
+
+    fn reset_last_error(&mut self) {
         self.state.last_error = None;
         self.state.last_error_class = None;
-        self.pending_hook_contexts.clear();
-        self.state.messages = messages;
+        self.state.last_error_retryable = None;
     }
 
     async fn ensure_initialized(&mut self) -> Result<(), AgentError> {
@@ -486,9 +578,11 @@ impl Agent {
         self.state.pending_tool_calls.clear();
         self.state.usage = AgentUsage::default();
         self.state.last_request_input_tokens = 0;
-        self.state.last_error = None;
-        self.state.last_error_class = None;
+        self.reset_last_error();
         self.pending_hook_contexts.clear();
+        self.overflow_recovery_attempted = false;
+        self.max_tokens_recovery_attempted = false;
+        self.max_tokens_recovery_count = 0;
 
         let outcome = match init_err {
             Some(err) => Err(Stop::Failed(err.to_string())),
@@ -496,6 +590,7 @@ impl Agent {
         };
 
         self.abort.clear();
+        self.steer.clear();
         self.state.pending_tool_calls.clear();
 
         let result = match outcome {
@@ -504,14 +599,25 @@ impl Agent {
             }
             Err(Stop::Aborted) => {
                 self.state.last_error = Some("Agent run aborted".into());
+                self.state.last_error_class = None;
                 self.finish_run(AgentRunStatus::Aborted, None, None)
             }
             Err(Stop::Controlled(reason)) => {
                 self.state.last_error =
                     Some(reason.unwrap_or_else(|| "Run stopped by runtime control".into()));
+                self.state.last_error_class = None;
                 self.finish_run(AgentRunStatus::Aborted, None, None)
             }
+            Err(Stop::Overflow(error)) => {
+                self.state.last_error = Some(error.clone());
+                self.state.last_error_class = Some(ProviderErrorClass::ContextWindowExceeded);
+                self.finish_run(AgentRunStatus::Failed, None, Some(error))
+            }
             Err(Stop::Failed(error)) => {
+                // Keep `last_error_class` only when the run failed on the exact recorded provider error.
+                if self.state.last_error.as_deref() != Some(error.as_str()) {
+                    self.state.last_error_class = None;
+                }
                 self.state.last_error = Some(error.clone());
                 self.finish_run(AgentRunStatus::Failed, None, Some(error))
             }
@@ -584,15 +690,27 @@ impl Agent {
             })
             .await;
 
-            // Clear the previous turn's error state so it never leaks into this turn.
-            self.state.last_error = None;
-            self.state.last_error_class = None;
+            // Fresh error slate per turn: nothing from a previous turn may leak into
+            // this turn's error classification or retry decision.
+            self.reset_last_error();
 
-            let request = self.prepare_model_request(token).await?;
             let GeneratedTurn {
                 message,
                 finish_reason,
-            } = self.stream_prepared_request(request, token).await?;
+                interrupted,
+            } = self
+                .generate_assistant_message_with_provider_retry(token)
+                .await?;
+
+            if interrupted && message.content.is_empty() {
+                self.emit_with(|snapshot| AgentEvent::TurnFinished {
+                    iteration,
+                    tool_call_count: 0,
+                    snapshot,
+                })
+                .await;
+                continue;
+            }
 
             if finish_reason == AgentModelFinishReason::Aborted {
                 return Err(Stop::Aborted);
@@ -605,6 +723,8 @@ impl Agent {
                     AgentModelFinishReason::ContentFilter => {
                         return Err(Stop::Failed(CONTENT_FILTER_EMPTY_TURN_MESSAGE.into()));
                     }
+                    // Preserve empty messages caused by `MaxTokens` or `Unknown` so
+                    // finish-reason recovery/failure handling below runs cleanly.
                     AgentModelFinishReason::MaxTokens | AgentModelFinishReason::Unknown => {}
                     _ => return Err(Stop::Failed("Model returned empty response".into())),
                 }
@@ -612,6 +732,16 @@ impl Agent {
 
             let tool_calls: Vec<AgentToolCallPart> = message.tool_calls().cloned().collect();
             self.record_assistant_message(message, finish_reason).await;
+
+            if interrupted {
+                self.emit_with(|snapshot| AgentEvent::TurnFinished {
+                    iteration,
+                    tool_call_count: 0,
+                    snapshot,
+                })
+                .await;
+                continue;
+            }
 
             if tool_calls.is_empty() {
                 match finish_reason {
@@ -621,6 +751,15 @@ impl Agent {
                         ));
                     }
                     AgentModelFinishReason::MaxTokens => {
+                        if self.recover_from_incomplete_max_tokens_turn().await {
+                            self.emit_with(|snapshot| AgentEvent::TurnFinished {
+                                iteration,
+                                tool_call_count: 0,
+                                snapshot,
+                            })
+                            .await;
+                            continue;
+                        }
                         return Err(Stop::Failed(MAX_TOKENS_INCOMPLETE_TURN_MESSAGE.into()));
                     }
                     AgentModelFinishReason::Error => {
@@ -647,7 +786,9 @@ impl Agent {
                 return Ok(None);
             }
 
-            // Execute tool calls emitted in this turn.
+            // A turn yielding tool calls is forward progress: reset the consecutive cut-off streak.
+            self.max_tokens_recovery_count = 0;
+
             self.state.pending_tool_calls =
                 tool_calls.iter().map(|c| c.tool_call_id.clone()).collect();
 
@@ -696,13 +837,383 @@ impl Agent {
     }
 
     // -------------------------------------------------------------------------
-    // Model request preparation (`prepareTurn` + `beforeModel`) & streaming
+    // Stage 4: Retry, Overflow/MaxTokens Recovery, & Unknown Continuation
     // -------------------------------------------------------------------------
 
-    async fn prepare_model_request(
-        &self,
+    async fn generate_assistant_message_with_provider_retry(
+        &mut self,
         token: &CancellationToken,
+    ) -> Result<GeneratedTurn, Stop> {
+        let first = self.issue_turn_with_provider_retry(token).await?;
+        if first.finish_reason != AgentModelFinishReason::Unknown || first.interrupted {
+            return Ok(first);
+        }
+
+        // Local tool calls must receive their results before another request.
+        if first.message.tool_calls().next().is_some() {
+            return Ok(first);
+        }
+
+        // An unknown finish reason without tool calls permits one continuation from partial history.
+        self.record_assistant_message(first.message, first.finish_reason)
+            .await;
+        let mut meta = Map::new();
+        meta.insert("displayRole".into(), json!("system"));
+        self.add_user_reminder_message_with_metadata(
+            UNKNOWN_FINISH_CONTINUATION_REMINDER.into(),
+            meta,
+        )
+        .await;
+        self.reset_last_error();
+        self.issue_turn_with_provider_retry(token).await
+    }
+
+    async fn issue_turn_with_provider_retry(
+        &mut self,
+        token: &CancellationToken,
+    ) -> Result<GeneratedTurn, Stop> {
+        let mut attempt: u32 = 0;
+        loop {
+            let turn = self
+                .generate_assistant_message_with_overflow_recovery(token)
+                .await?;
+            if attempt >= PROVIDER_ERROR_MAX_RETRIES
+                || !self.is_retryable_provider_error_turn(&turn)
+            {
+                return Ok(turn);
+            }
+            attempt += 1;
+            self.emit_retry_notice_and_backoff(attempt, token).await?;
+        }
+    }
+
+    async fn issue_prepared_with_provider_retry(
+        &mut self,
+        request: AgentModelRequest,
+        token: &CancellationToken,
+    ) -> Result<GeneratedTurn, Stop> {
+        let mut attempt: u32 = 0;
+        loop {
+            let turn = self.issue_prepared_request(request.clone(), token).await?;
+            if attempt >= PROVIDER_ERROR_MAX_RETRIES
+                || !self.is_retryable_provider_error_turn(&turn)
+            {
+                return Ok(turn);
+            }
+            attempt += 1;
+            self.emit_retry_notice_and_backoff(attempt, token).await?;
+        }
+    }
+
+    async fn emit_retry_notice_and_backoff(
+        &mut self,
+        attempt: u32,
+        token: &CancellationToken,
+    ) -> Result<(), Stop> {
+        let provider_error = self.state.last_error.clone();
+        self.reset_last_error();
+
+        let base_ms = self.retry_base_delay.as_millis() as u64;
+        let multiplier = 1u64.checked_shl(attempt - 1).unwrap_or(u64::MAX);
+        let delay_ms = base_ms
+            .saturating_mul(multiplier)
+            .min(PROVIDER_ERROR_RETRY_MAX_DELAY_MS);
+
+        let mut meta = Map::new();
+        meta.insert("kind".into(), json!("provider_error_retry"));
+        meta.insert("reason".into(), json!("provider_error_retry"));
+        meta.insert("phase".into(), json!("started"));
+        meta.insert("iteration".into(), json!(self.state.iteration));
+        meta.insert("attempt".into(), json!(attempt));
+        meta.insert("maxRetries".into(), json!(PROVIDER_ERROR_MAX_RETRIES));
+        meta.insert("delayMs".into(), json!(delay_ms));
+        if let Some(err) = provider_error {
+            meta.insert("providerError".into(), json!(err));
+        }
+
+        let msg =
+            format!("provider error — retrying (attempt {attempt}/{PROVIDER_ERROR_MAX_RETRIES})");
+        self.emit_with(|snapshot| AgentEvent::StatusNotice {
+            message: msg,
+            metadata: Some(meta),
+            snapshot,
+        })
+        .await;
+
+        self.abortable_delay(Duration::from_millis(delay_ms), token)
+            .await
+    }
+
+    fn is_retryable_provider_error_turn(&self, turn: &GeneratedTurn) -> bool {
+        if turn.finish_reason != AgentModelFinishReason::Error {
+            return false;
+        }
+        // Do not retry if visible text or tool calls were already streamed; partial
+        // reasoning alone is safe to discard on retry.
+        if turn
+            .message
+            .content
+            .iter()
+            .any(|part| !matches!(part, AgentMessagePart::Reasoning { .. }))
+        {
+            return false;
+        }
+        if matches!(
+            self.state.last_error_class,
+            Some(ProviderErrorClass::Auth | ProviderErrorClass::ContextWindowExceeded)
+        ) {
+            return false;
+        }
+        self.state.last_error_retryable == Some(true)
+    }
+
+    async fn abortable_delay(
+        &self,
+        duration: Duration,
+        token: &CancellationToken,
+    ) -> Result<(), Stop> {
+        if token.is_cancelled() {
+            return Err(Stop::Aborted);
+        }
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(Stop::Aborted),
+            _ = tokio::time::sleep(duration) => Ok(()),
+        }
+    }
+
+    async fn generate_assistant_message_with_overflow_recovery(
+        &mut self,
+        token: &CancellationToken,
+    ) -> Result<GeneratedTurn, Stop> {
+        let first = self.generate_single_attempt(false, token).await?;
+        if self.is_recoverable_max_tokens_turn(&first) {
+            return self
+                .retry_truncated_turn_with_compaction(first, token)
+                .await;
+        }
+        if !self.is_recoverable_overflow_turn(&first) {
+            return Ok(first);
+        }
+
+        self.overflow_recovery_attempted = true;
+        let provider_error = self.state.last_error.clone();
+        if self.prepare_turn_fn.is_none() {
+            return Err(Stop::Overflow(format_overflow_error(
+                CONTEXT_WINDOW_OVERFLOW_NO_RECOVERY_MESSAGE,
+                provider_error.as_deref(),
+            )));
+        }
+
+        let mut meta = Map::new();
+        meta.insert("kind".into(), json!("context_overflow_recovery"));
+        meta.insert("reason".into(), json!("context_overflow_recovery"));
+        meta.insert("phase".into(), json!("started"));
+        meta.insert("iteration".into(), json!(self.state.iteration));
+        if let Some(err) = &provider_error {
+            meta.insert("providerError".into(), json!(err));
+        }
+        self.emit_with(|snapshot| AgentEvent::StatusNotice {
+            message: "context window exceeded — compacting and retrying".into(),
+            metadata: Some(meta),
+            snapshot,
+        })
+        .await;
+
+        let retry = self.generate_single_attempt(true, token).await?;
+        if retry.finish_reason == AgentModelFinishReason::Error
+            && self.state.last_error_class == Some(ProviderErrorClass::ContextWindowExceeded)
+        {
+            return Err(Stop::Overflow(format_overflow_error(
+                CONTEXT_WINDOW_OVERFLOW_RECOVERY_FAILED_MESSAGE,
+                self.state.last_error.as_deref(),
+            )));
+        }
+        Ok(retry)
+    }
+
+    fn is_recoverable_overflow_turn(&self, turn: &GeneratedTurn) -> bool {
+        if turn.finish_reason != AgentModelFinishReason::Error
+            || self.state.last_error_class != Some(ProviderErrorClass::ContextWindowExceeded)
+            || self.overflow_recovery_attempted
+        {
+            return false;
+        }
+        turn.message.tool_calls().next().is_none()
+    }
+
+    fn is_recoverable_max_tokens_turn(&self, turn: &GeneratedTurn) -> bool {
+        if turn.finish_reason != AgentModelFinishReason::MaxTokens
+            || self.max_tokens_recovery_attempted
+            || self.prepare_turn_fn.is_none()
+        {
+            return false;
+        }
+        turn.message.tool_calls().next().is_none()
+    }
+
+    async fn retry_truncated_turn_with_compaction(
+        &mut self,
+        first: GeneratedTurn,
+        token: &CancellationToken,
+    ) -> Result<GeneratedTurn, Stop> {
+        self.max_tokens_recovery_attempted = true;
+        let iteration = self.state.iteration;
+
+        let mut started_meta = Map::new();
+        started_meta.insert("kind".into(), json!("max_tokens_compaction"));
+        started_meta.insert("reason".into(), json!("max_tokens_compaction"));
+        started_meta.insert("iteration".into(), json!(iteration));
+        started_meta.insert("phase".into(), json!("started"));
+
+        self.emit_with(|snapshot| AgentEvent::StatusNotice {
+            message: "response hit the output token limit — compacting and retrying".into(),
+            metadata: Some(started_meta),
+            snapshot,
+        })
+        .await;
+
+        let prepared = match self.prepare_model_request(token, true).await {
+            Ok(req) => req,
+            Err(Stop::Overflow(_)) => {
+                // Nothing to compact — return `first` so the loop's nudge recovery or
+                // max-tokens error handles the preserved truncated turn.
+                let mut failed_meta = Map::new();
+                failed_meta.insert("kind".into(), json!("max_tokens_compaction"));
+                failed_meta.insert("reason".into(), json!("max_tokens_compaction"));
+                failed_meta.insert("iteration".into(), json!(iteration));
+                failed_meta.insert("phase".into(), json!("failed"));
+                self.emit_with(|snapshot| AgentEvent::StatusNotice {
+                    message: "output-token-limit recovery failed: nothing to compact".into(),
+                    metadata: Some(failed_meta),
+                    snapshot,
+                })
+                .await;
+                return Ok(first);
+            }
+            Err(other) => {
+                self.record_assistant_message(first.message, first.finish_reason)
+                    .await;
+                return Err(other);
+            }
+        };
+
+        let retry = match self
+            .issue_prepared_with_provider_retry(prepared, token)
+            .await
+        {
+            Ok(turn) => turn,
+            Err(stop) => {
+                self.record_assistant_message(first.message, first.finish_reason)
+                    .await;
+                return Err(stop);
+            }
+        };
+
+        if retry.finish_reason == AgentModelFinishReason::Aborted {
+            self.record_assistant_message(first.message, first.finish_reason)
+                .await;
+            return Err(Stop::Aborted);
+        }
+        if retry.finish_reason == AgentModelFinishReason::Error
+            && retry.message.tool_calls().next().is_none()
+        {
+            self.record_assistant_message(first.message, first.finish_reason)
+                .await;
+            if !retry.message.content.is_empty() {
+                self.record_assistant_message(retry.message, retry.finish_reason)
+                    .await;
+            }
+            return Err(Stop::Failed(self.last_error_or("Model stream failed")));
+        }
+        if retry.message.content.is_empty() {
+            return Ok(first);
+        }
+        Ok(retry)
+    }
+
+    async fn recover_from_incomplete_max_tokens_turn(&mut self) -> bool {
+        if self.max_tokens_recovery_count >= MAX_TOKENS_RECOVERY_LIMIT {
+            return false;
+        }
+        self.max_tokens_recovery_count += 1;
+        let attempt = self.max_tokens_recovery_count;
+
+        let mut meta = Map::new();
+        meta.insert("kind".into(), json!("max_tokens_recovery"));
+        meta.insert("reason".into(), json!("max_tokens_recovery"));
+        meta.insert("phase".into(), json!("started"));
+        meta.insert("iteration".into(), json!(self.state.iteration));
+        meta.insert("attempt".into(), json!(attempt));
+        meta.insert("maxRetries".into(), json!(MAX_TOKENS_RECOVERY_LIMIT));
+
+        let msg = format!(
+            "output-token limit reached before a tool call — nudging for a more concise response (attempt {attempt}/{MAX_TOKENS_RECOVERY_LIMIT})"
+        );
+        self.emit_with(|snapshot| AgentEvent::StatusNotice {
+            message: msg,
+            metadata: Some(meta),
+            snapshot,
+        })
+        .await;
+        self.add_user_reminder_message(MAX_TOKENS_RECOVERY_NUDGE.into())
+            .await;
+        true
+    }
+
+    async fn generate_single_attempt(
+        &mut self,
+        overflow_recovery: bool,
+        token: &CancellationToken,
+    ) -> Result<GeneratedTurn, Stop> {
+        let request = self.prepare_model_request(token, overflow_recovery).await?;
+        self.issue_prepared_request(request, token).await
+    }
+
+    async fn issue_prepared_request(
+        &mut self,
+        request: AgentModelRequest,
+        token: &CancellationToken,
+    ) -> Result<GeneratedTurn, Stop> {
+        let steer_token = self.steer.start();
+        let outcome = self
+            .stream_prepared_request(request, token, &steer_token)
+            .await;
+        self.steer.clear();
+        outcome
+    }
+
+    // -------------------------------------------------------------------------
+    // Model request preparation (`consumePendingUserMessage` + `prepareTurn` + `beforeModel`)
+    // -------------------------------------------------------------------------
+
+    async fn consume_pending_user_message(&mut self) -> Option<AgentMessage> {
+        let handler = self.consume_pending_user_message_fn.clone()?;
+        let pending = handler().await?;
+        let trimmed = pending.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut metadata = Map::new();
+        metadata.insert("userRunSpan".into(), json!(0));
+        let message = AgentMessage::with_metadata(
+            AgentMessageRole::User,
+            vec![AgentMessagePart::text(trimmed)],
+            metadata,
+        );
+        self.push_message(message.clone()).await;
+        Some(message)
+    }
+
+    async fn prepare_model_request(
+        &mut self,
+        token: &CancellationToken,
+        overflow_recovery: bool,
     ) -> Result<AgentModelRequest, Stop> {
+        // Dequeue any pending steering input at every request boundary before
+        // `prepare_turn` projects the transcript.
+        let _ = self.consume_pending_user_message().await;
+
         let mut request = AgentModelRequest {
             system_prompt: self.system_prompt.clone(),
             messages: self.state.messages.clone(),
@@ -710,7 +1221,7 @@ impl Agent {
             options: self.model_options.clone(),
         };
 
-        if let Some(prepare_turn) = &self.prepare_turn_fn {
+        if let Some(prepare_turn) = self.prepare_turn_fn.clone() {
             let listeners = self.listeners.clone();
             let on_event_hooks = self.hooks.on_event.clone();
             let snapshot_for_notice = self.snapshot();
@@ -735,13 +1246,34 @@ impl Agent {
                 request.tools.clone(),
                 self.message_model_info.clone(),
                 token.clone(),
-                false,
+                overflow_recovery,
                 (self.state.last_request_input_tokens > 0)
                     .then_some(self.state.last_request_input_tokens),
                 Some(emit_notice),
             );
 
-            if let Some(projected) = prepare_turn(ctx).await {
+            let projected = prepare_turn(ctx).await;
+            if overflow_recovery {
+                let before_len = serde_json::to_string(&request.messages)
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                let shrunk = projected
+                    .as_ref()
+                    .and_then(|p| p.messages.as_ref())
+                    .is_some_and(|msgs| {
+                        serde_json::to_string(msgs)
+                            .map(|s| s.len() < before_len)
+                            .unwrap_or(false)
+                    });
+                if !shrunk {
+                    return Err(Stop::Overflow(format_overflow_error(
+                        CONTEXT_WINDOW_OVERFLOW_NOTHING_TO_COMPACT_MESSAGE,
+                        self.state.last_error.as_deref(),
+                    )));
+                }
+            }
+
+            if let Some(projected) = projected {
                 if let Some(messages) = projected.messages {
                     request.messages = messages;
                 }
@@ -787,6 +1319,7 @@ impl Agent {
         &mut self,
         request: AgentModelRequest,
         token: &CancellationToken,
+        steer_token: &CancellationToken,
     ) -> Result<GeneratedTurn, Stop> {
         let usage_before = self.state.usage.clone();
         let mut stream = self.model.stream(request);
@@ -796,11 +1329,20 @@ impl Agent {
         let mut finish_reason = AgentModelFinishReason::Unknown;
         let mut surfaced_request_id: Option<String> = None;
         let mut last_tool_delta_at: Option<Instant> = None;
+        let mut interrupted = false;
 
         loop {
+            if steer_token.is_cancelled() {
+                interrupted = true;
+                break;
+            }
             let event = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(Stop::Aborted),
+                _ = steer_token.cancelled() => {
+                    interrupted = true;
+                    break;
+                }
                 ev = stream.next() => ev,
             };
             let Some(event) = event else { break };
@@ -870,12 +1412,18 @@ impl Agent {
                     request_id,
                     error,
                     error_class,
+                    error_retryable,
                 } => {
                     finish_reason = reason;
                     surfaced_request_id = request_id;
-                    if error.is_some() {
-                        self.state.last_error = error;
-                        self.state.last_error_class = error_class;
+                    if let Some(err_str) = error {
+                        let classified =
+                            error_class.unwrap_or_else(|| classify_provider_error(&err_str));
+                        let retryable = error_retryable
+                            .unwrap_or_else(|| is_retryable_provider_error(&err_str));
+                        self.state.last_error = Some(err_str);
+                        self.state.last_error_class = Some(classified);
+                        self.state.last_error_retryable = Some(retryable);
                     }
                 }
             }
@@ -884,8 +1432,11 @@ impl Agent {
         if token.is_cancelled() {
             return Err(Stop::Aborted);
         }
+        if interrupted {
+            finish_reason = AgentModelFinishReason::Stop;
+        }
 
-        let (parts, metadata) = assembler.finish();
+        let (parts, metadata) = assembler.finish_with_interrupted(interrupted);
         let mut message = AgentMessage::with_metadata(AgentMessageRole::Assistant, parts, metadata);
         message.metrics = self.state.usage.delta_since(&usage_before);
         message.model_info = self.message_model_info.clone();
@@ -906,6 +1457,7 @@ impl Agent {
         Ok(GeneratedTurn {
             message,
             finish_reason,
+            interrupted,
         })
     }
 
@@ -1416,7 +1968,15 @@ impl Agent {
     }
 
     async fn add_user_reminder_message(&mut self, text: String) {
-        let mut metadata = Map::new();
+        self.add_user_reminder_message_with_metadata(text, Map::new())
+            .await;
+    }
+
+    async fn add_user_reminder_message_with_metadata(
+        &mut self,
+        text: String,
+        mut metadata: Map<String, Value>,
+    ) {
         metadata.insert("userRunSpan".into(), json!(0));
         let msg = AgentMessage::with_metadata(
             AgentMessageRole::User,
@@ -1527,6 +2087,13 @@ impl Agent {
         for hook in &active_hooks {
             hook(event.clone()).await;
         }
+    }
+}
+
+fn format_overflow_error(message: &str, provider_error: Option<&str>) -> String {
+    match provider_error.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(err) => format!("{message} (provider reported: {err})"),
+        None => message.to_string(),
     }
 }
 
@@ -1767,14 +2334,32 @@ impl MessageAssembler {
         }
     }
 
-    fn finish(mut self) -> (Vec<AgentMessagePart>, Map<String, Value>) {
+    #[cfg(test)]
+    fn finish(self) -> (Vec<AgentMessagePart>, Map<String, Value>) {
+        self.finish_with_interrupted(false)
+    }
+
+    fn finish_with_interrupted(
+        mut self,
+        interrupted: bool,
+    ) -> (Vec<AgentMessagePart>, Map<String, Value>) {
         let mut parts = Vec::with_capacity(self.slots.len());
         let mut invalid_tool_calls = Vec::new();
 
         for slot in self.slots {
             match slot {
-                Slot::Part(part) => parts.push(part),
+                Slot::Part(part) => {
+                    // An interrupted stream may hold unsigned/partial reasoning; keep only visible content.
+                    if interrupted && matches!(part, AgentMessagePart::Reasoning { .. }) {
+                        continue;
+                    }
+                    parts.push(part);
+                }
                 Slot::Tool(key) => {
+                    // Drop potentially incomplete tool JSON when steered mid-stream.
+                    if interrupted {
+                        continue;
+                    }
                     let Some(tool) = self.tools.remove(&key) else {
                         continue;
                     };
@@ -1930,7 +2515,7 @@ mod tests {
     use crate::hooks::{
         AgentAfterToolResult, AgentBeforeModelResult, AgentBeforeToolResult,
         AgentPrepareTurnResult, AgentRunStartResult, AgentRuntimePluginSetup, AgentStopControl,
-        approval_handler, create_plugin, prepare_turn_handler,
+        approval_handler, create_plugin, pending_user_message_handler, prepare_turn_handler,
     };
     use crate::tool::create_tool;
     use futures::stream::{self, BoxStream};
@@ -1997,6 +2582,7 @@ mod tests {
             request_id: None,
             error: None,
             error_class: None,
+            error_retryable: None,
         }
     }
 
@@ -2006,6 +2592,7 @@ mod tests {
             model_id: "mock-1".into(),
             model: Some(model),
             system_prompt: Some("sys".into()),
+            retry_base_delay: Some(Duration::from_millis(5)),
             ..Default::default()
         })
         .unwrap()
@@ -2014,8 +2601,8 @@ mod tests {
     #[tokio::test]
     async fn completes_simple_text_run_and_streams_events() {
         let model = ScriptedModel::new(vec![vec![
-            text("Halo"),
-            text(", dunia"),
+            text("Hello"),
+            text(", world"),
             AgentModelEvent::Usage {
                 usage: AgentUsage {
                     input_tokens: 3,
@@ -2057,9 +2644,9 @@ mod tests {
             sink.lock().unwrap().push(name);
         });
 
-        let result = agent.run("Hai").await;
+        let result = agent.run("Hi").await;
         assert_eq!(result.status, AgentRunStatus::Completed);
-        assert_eq!(result.output_text, "Halo, dunia");
+        assert_eq!(result.output_text, "Hello, world");
         assert_eq!(result.iterations, 1);
         assert_eq!(result.usage.input_tokens, 3);
         assert_eq!(result.messages.len(), 2);
@@ -2077,8 +2664,8 @@ mod tests {
                 "run-started",
                 "message-added:User",
                 "turn-started",
-                "delta:Halo",
-                "delta:Halo, dunia",
+                "delta:Hello",
+                "delta:Hello, world",
                 "usage",
                 "assistant-message",
                 "message-added:Assistant",
@@ -2247,12 +2834,10 @@ mod tests {
         assert_eq!(result.status, AgentRunStatus::Completed);
 
         let recorded = log.lock().unwrap().clone();
-        // Both start before `slow` finishes, and `fast` finishes first.
         let fast_finish_pos = recorded.iter().position(|x| x == "fast-finish").unwrap();
         let slow_finish_pos = recorded.iter().position(|x| x == "slow-finish").unwrap();
         assert!(fast_finish_pos < slow_finish_pos, "{recorded:?}");
 
-        // Appended `tool` messages still preserve assistant call order (`slow` then `fast`).
         let tool_msgs: Vec<_> = result
             .messages
             .iter()
@@ -2387,13 +2972,11 @@ mod tests {
 
         let model = ScriptedModel::dynamic(vec![
             Box::new(|req| {
-                // Reminder is injected before the first turn.
                 let last = req.messages.last().unwrap();
                 assert!(last.text().contains("submit_result"));
                 vec![text("I am done"), finish(AgentModelFinishReason::Stop)]
             }),
             Box::new(|req| {
-                // Model tried to stop without calling submit_result -> reminded again.
                 let last = req.messages.last().unwrap();
                 assert!(last.text().contains("submit_result"));
                 vec![
@@ -2476,6 +3059,7 @@ mod tests {
             request_id: None,
             error: Some("HTTP 401".into()),
             error_class: Some(ProviderErrorClass::Auth),
+            error_retryable: Some(false),
         }]]);
         let mut agent = agent_with(model);
         let failed = Arc::new(StdMutex::new(None));
@@ -2492,12 +3076,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_finish_reason_fails_run() {
-        let model = ScriptedModel::new(vec![vec![text("partial")]]);
-        let mut agent = agent_with(model);
+    async fn missing_finish_reason_continues_once_and_fails_if_repeated() {
+        let model = ScriptedModel::new(vec![vec![text("partial 1")], vec![text("partial 2")]]);
+        let mut agent = agent_with(model.clone());
         let result = agent.run("x").await;
         assert_eq!(result.status, AgentRunStatus::Failed);
-        assert_eq!(result.output_text, "partial");
+        assert_eq!(result.output_text, "partial 2");
+        assert_eq!(model.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn missing_finish_reason_recovers_when_continuation_completes() {
+        let model = ScriptedModel::dynamic(vec![
+            Box::new(|_| vec![text("first half")]),
+            Box::new(|req| {
+                assert_eq!(req.messages[1].text(), "first half");
+                assert!(
+                    req.messages[2]
+                        .text()
+                        .contains("Continue from where you left off")
+                );
+                vec![text("second half"), finish(AgentModelFinishReason::Stop)]
+            }),
+        ]);
+        let mut agent = agent_with(model);
+        let result = agent.run("x").await;
+        assert_eq!(result.status, AgentRunStatus::Completed);
+        assert_eq!(result.output_text, "second half");
     }
 
     #[tokio::test]
@@ -2535,10 +3140,8 @@ mod tests {
             None,
             None,
         );
-        // Array fragment `[1,2]}` starts with `[`, but `current` is not yet complete JSON -> concatenate.
         a.push_tool_delta(Some(0), None, None, Some("[1,2]}".into()), None, None);
 
-        // Second tool receives a full snapshot followed by a corrected full snapshot.
         a.push_tool_delta(
             None,
             Some("c2".into()),
@@ -2640,7 +3243,6 @@ mod tests {
 
         let events = log.lock().unwrap().clone();
         let pos = |label: &str| events.iter().position(|e| e == label).unwrap();
-        // `p1` and `p2` finish before `seq` starts; `seq` finishes before `p3` starts.
         assert!(pos("p2-end") < pos("p1-end"), "{events:?}");
         assert!(pos("p1-end") < pos("seq-start"), "{events:?}");
         assert!(pos("seq-end") < pos("p3-start"), "{events:?}");
@@ -2794,7 +3396,6 @@ mod tests {
                         Some(AgentRunStartResult {
                             stop: true,
                             reason: Some("blocked by policy".into()),
-                            // Must NOT be injected when stop == true.
                             append_context: Some("should not appear".into()),
                         })
                     } else {
@@ -2862,7 +3463,6 @@ mod tests {
             ctx.emit_status_notice("auto-compacting", None);
             Some(AgentPrepareTurnResult {
                 messages: Some(vec![AgentMessage::user("compacted summary")]),
-                // Leave system_prompt as None to verify original system prompt is preserved.
                 system_prompt: None,
             })
         });
@@ -2906,6 +3506,7 @@ mod tests {
                     request_id: Some("req_abc_123".into()),
                     error: None,
                     error_class: None,
+                    error_retryable: None,
                 },
             ]
         })]);
@@ -2933,7 +3534,6 @@ mod tests {
             *seen_request_id.lock().unwrap(),
             Some("req_abc_123".to_string())
         );
-        // Saved transcript retains the original unprojected user message!
         assert_eq!(result.messages.len(), 2);
         assert_eq!(result.messages[0].text(), "very long original message");
     }
@@ -3194,7 +3794,6 @@ mod tests {
 
     #[tokio::test]
     async fn before_tool_policy_override_triggers_approval_and_after_tool_stop_isolates_context() {
-        // Part 1: `before_tool` dynamically overrides `auto_approve: true` -> `auto_approve: false`.
         let echo = create_tool(
             "echo",
             "Echo",
@@ -3249,7 +3848,6 @@ mod tests {
         assert_eq!(res.status, AgentRunStatus::Completed);
         assert_eq!(res.output_text, "live policy handled");
 
-        // Part 2: Parallel sibling stopped by `after_tool` never leaks straggling context into next run.
         let slow = create_tool(
             "slow",
             "Slow",
@@ -3337,5 +3935,478 @@ mod tests {
         assert!(serialized.contains("post waiter"));
         assert!(!serialized.contains("Stale note from stopped run."));
         assert!(!serialized.contains("post slow"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 4 Tests: Transient Retries, Overflow/MaxTokens Recovery, & Steering
+    // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn retries_transient_provider_errors_with_backoff_and_discards_failed_reasoning() {
+        let notices = Arc::new(StdMutex::new(Vec::new()));
+        let notices_sink = notices.clone();
+
+        let model = ScriptedModel::new(vec![
+            vec![
+                AgentModelEvent::ReasoningDelta {
+                    text: "draft thinking".into(),
+                    redacted: None,
+                },
+                AgentModelEvent::Finish {
+                    reason: AgentModelFinishReason::Error,
+                    request_id: None,
+                    error: Some("Provider returned HTTP 503 Service Unavailable".into()),
+                    error_class: None,
+                    error_retryable: None,
+                },
+            ],
+            vec![AgentModelEvent::Finish {
+                reason: AgentModelFinishReason::Error,
+                request_id: None,
+                error: Some("Provider returned error".into()),
+                error_class: None,
+                error_retryable: None,
+            }],
+            vec![
+                AgentModelEvent::ReasoningDelta {
+                    text: "clean thinking".into(),
+                    redacted: None,
+                },
+                text("recovered after retries"),
+                finish(AgentModelFinishReason::Stop),
+            ],
+        ]);
+
+        let mut agent = agent_with(model.clone());
+        agent.subscribe(move |ev| {
+            if let AgentEvent::StatusNotice { message, .. } = ev {
+                notices_sink.lock().unwrap().push(message.clone());
+            }
+        });
+
+        let result = agent.run("Hello").await;
+        assert_eq!(result.status, AgentRunStatus::Completed);
+        assert_eq!(result.output_text, "recovered after retries");
+        assert_eq!(result.iterations, 1);
+        assert_eq!(model.requests.lock().unwrap().len(), 3);
+        assert_eq!(result.messages[1].reasoning_text(), "clean thinking");
+        assert_eq!(
+            *notices.lock().unwrap(),
+            vec![
+                "provider error — retrying (attempt 1/3)",
+                "provider error — retrying (attempt 2/3)",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_when_visible_text_was_already_streamed_or_non_retryable() {
+        let model = ScriptedModel::new(vec![vec![
+            text("already shown to user"),
+            AgentModelEvent::Finish {
+                reason: AgentModelFinishReason::Error,
+                request_id: None,
+                error: Some("Provider returned HTTP 503 Service Unavailable".into()),
+                error_class: None,
+                error_retryable: Some(true),
+            },
+        ]]);
+        let mut agent = agent_with(model.clone());
+        let res = agent.run("Hi").await;
+        assert_eq!(res.status, AgentRunStatus::Failed);
+        assert_eq!(model.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recovers_from_context_window_overflow_with_forced_compaction() {
+        let saw_overflow_flag = Arc::new(AtomicBool::new(false));
+        let flag_sink = saw_overflow_flag.clone();
+
+        let prepare = prepare_turn_handler(move |ctx| {
+            let flag_sink = flag_sink.clone();
+            async move {
+                if !ctx.overflow_recovery {
+                    return None;
+                }
+                flag_sink.store(true, Ordering::SeqCst);
+                Some(AgentPrepareTurnResult {
+                    messages: Some(vec![AgentMessage::user("short")]),
+                    system_prompt: None,
+                })
+            }
+        });
+
+        let model = ScriptedModel::dynamic(vec![
+            Box::new(|req| {
+                assert!(req.messages[0].text().len() > 20);
+                vec![AgentModelEvent::Finish {
+                    reason: AgentModelFinishReason::Error,
+                    request_id: None,
+                    error: Some("maximum context length exceeded".into()),
+                    error_class: None,
+                    error_retryable: None,
+                }]
+            }),
+            Box::new(|req| {
+                assert_eq!(req.messages.len(), 1);
+                assert_eq!(req.messages[0].text(), "short");
+                vec![
+                    text("compacted success"),
+                    finish(AgentModelFinishReason::Stop),
+                ]
+            }),
+        ]);
+
+        let mut agent = Agent::new(AgentConfig {
+            model: Some(model),
+            prepare_turn: Some(prepare),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let res = agent
+            .run("this is a much longer initial prompt that exceeds the window")
+            .await;
+        assert_eq!(res.status, AgentRunStatus::Completed);
+        assert!(saw_overflow_flag.load(Ordering::SeqCst));
+        assert_eq!(res.output_text, "compacted success");
+    }
+
+    #[tokio::test]
+    async fn overflow_without_compaction_pipeline_surfaces_actionable_error_and_class() {
+        let model = ScriptedModel::new(vec![vec![AgentModelEvent::Finish {
+            reason: AgentModelFinishReason::Error,
+            request_id: None,
+            error: Some("prompt is too long".into()),
+            error_class: None,
+            error_retryable: None,
+        }]]);
+
+        let mut agent = agent_with(model);
+        let res = agent.run("huge").await;
+        assert_eq!(res.status, AgentRunStatus::Failed);
+        assert!(
+            res.error
+                .as_deref()
+                .unwrap()
+                .contains(CONTEXT_WINDOW_OVERFLOW_NO_RECOVERY_MESSAGE)
+        );
+        assert_eq!(
+            agent.snapshot().last_error_class,
+            Some(ProviderErrorClass::ContextWindowExceeded)
+        );
+    }
+
+    #[tokio::test]
+    async fn recovers_max_tokens_turn_via_compaction_and_falls_back_to_nudges() {
+        // When `prepare_turn` has nothing to compact, Tier 1 hands off to Tier 2 nudge recovery.
+        let prepare = prepare_turn_handler(|_| async { None });
+        let notices = Arc::new(StdMutex::new(Vec::new()));
+        let notices_sink = notices.clone();
+
+        let model = ScriptedModel::dynamic(vec![
+            Box::new(|_| {
+                vec![
+                    text("cut off..."),
+                    finish(AgentModelFinishReason::MaxTokens),
+                ]
+            }),
+            Box::new(|req| {
+                let last = req.messages.last().unwrap();
+                assert_eq!(last.text(), MAX_TOKENS_RECOVERY_NUDGE);
+                vec![text("concise answer"), finish(AgentModelFinishReason::Stop)]
+            }),
+        ]);
+
+        let mut agent = Agent::new(AgentConfig {
+            model: Some(model),
+            prepare_turn: Some(prepare),
+            ..Default::default()
+        })
+        .unwrap();
+        agent.subscribe(move |ev| {
+            if let AgentEvent::StatusNotice { metadata, .. } = ev
+                && let Some(kind) = metadata
+                    .as_ref()
+                    .and_then(|m| m.get("kind"))
+                    .and_then(Value::as_str)
+            {
+                notices_sink.lock().unwrap().push(kind.to_string());
+            }
+        });
+
+        let res = agent.run("Write an essay").await;
+        assert_eq!(res.status, AgentRunStatus::Completed);
+        assert_eq!(res.output_text, "concise answer");
+        assert_eq!(
+            *notices.lock().unwrap(),
+            vec![
+                "max_tokens_compaction",
+                "max_tokens_compaction",
+                "max_tokens_recovery"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn injects_pending_user_steering_between_turns_and_interrupts_active_stream() {
+        // 1. Steering queued between tool execution and the next model request (seen by `prepare_turn`).
+        let queue = Arc::new(StdMutex::new(vec![
+            None,
+            Some("focus on security".to_string()),
+        ]));
+        let queue_for_handler = queue.clone();
+        let consume = pending_user_message_handler(move || {
+            let next = queue_for_handler.lock().unwrap().remove(0);
+            async move { next }
+        });
+
+        let saw_steer_in_prepare = Arc::new(AtomicBool::new(false));
+        let flag_sink = saw_steer_in_prepare.clone();
+        let prepare = prepare_turn_handler(move |ctx| {
+            let flag_sink = flag_sink.clone();
+            async move {
+                if ctx.iteration == 2 && ctx.messages.last().unwrap().text() == "focus on security"
+                {
+                    flag_sink.store(true, Ordering::SeqCst);
+                }
+                None
+            }
+        });
+
+        let echo = create_tool(
+            "echo",
+            "Echo",
+            json!({ "type": "object" }),
+            |_: Value, _| async { Ok::<_, Infallible>(json!("ok")) },
+        )
+        .arced();
+
+        let model = ScriptedModel::dynamic(vec![
+            Box::new(|_| {
+                vec![
+                    tool_delta("c1", "echo", "{}"),
+                    finish(AgentModelFinishReason::ToolCalls),
+                ]
+            }),
+            Box::new(|req| {
+                assert_eq!(req.messages.last().unwrap().text(), "focus on security");
+                vec![text("steered answer"), finish(AgentModelFinishReason::Stop)]
+            }),
+        ]);
+
+        let mut agent = Agent::new(AgentConfig {
+            model: Some(model),
+            tools: vec![echo],
+            prepare_turn: Some(prepare),
+            consume_pending_user_message: Some(consume),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let res = agent.run("Review PR").await;
+        assert_eq!(res.status, AgentRunStatus::Completed);
+        assert!(saw_steer_in_prepare.load(Ordering::SeqCst));
+        assert_eq!(res.output_text, "steered answer");
+
+        // 2. Live mid-stream interruption via `SteerHandle::notify_pending_user_message()`.
+        struct SteerableModel {
+            calls: AtomicUsize,
+        }
+        impl AgentModel for SteerableModel {
+            fn stream(&self, req: AgentModelRequest) -> BoxStream<'static, AgentModelEvent> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    async_stream::stream! {
+                        yield AgentModelEvent::ReasoningDelta {
+                            text: "dropped thinking".into(),
+                            redacted: None,
+                        };
+                        yield AgentModelEvent::TextDelta {
+                            text: "partial visible".into(),
+                        };
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                    .boxed()
+                } else {
+                    assert_eq!(req.messages.last().unwrap().text(), "stop and pivot");
+                    stream::iter(vec![
+                        text("pivoted response"),
+                        finish(AgentModelFinishReason::Stop),
+                    ])
+                    .boxed()
+                }
+            }
+        }
+
+        let live_queue = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let live_queue_consumer = live_queue.clone();
+        let live_consume = pending_user_message_handler(move || {
+            let msg = if live_queue_consumer.lock().unwrap().is_empty() {
+                None
+            } else {
+                Some(live_queue_consumer.lock().unwrap().remove(0))
+            };
+            async move { msg }
+        });
+
+        let mut agent2 = Agent::new(AgentConfig {
+            model: Some(Arc::new(SteerableModel {
+                calls: AtomicUsize::new(0),
+            })),
+            consume_pending_user_message: Some(live_consume),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let steer_handle = agent2.steer_handle();
+        let live_queue_producer = live_queue.clone();
+        agent2.subscribe(move |ev| {
+            if let AgentEvent::AssistantTextDelta { text, .. } = ev
+                && text == "partial visible"
+            {
+                live_queue_producer
+                    .lock()
+                    .unwrap()
+                    .push("stop and pivot".into());
+                steer_handle.notify_pending_user_message();
+            }
+        });
+
+        let res2 = agent2.run("Initial question").await;
+        assert_eq!(res2.status, AgentRunStatus::Completed);
+        assert_eq!(res2.iterations, 2);
+        assert_eq!(res2.output_text, "pivoted response");
+        // Partial visible text kept, unsigned reasoning dropped!
+        assert_eq!(res2.messages[1].text(), "partial visible");
+        assert_eq!(res2.messages[1].reasoning_text(), "");
+        assert_eq!(res2.messages[2].text(), "stop and pivot");
+    }
+
+    #[tokio::test]
+    async fn abort_during_retry_backoff_cancels_immediately() {
+        let model = ScriptedModel::new(vec![vec![AgentModelEvent::Finish {
+            reason: AgentModelFinishReason::Error,
+            request_id: None,
+            error: Some("Provider returned HTTP 503 Service Unavailable".into()),
+            error_class: None,
+            error_retryable: Some(true),
+        }]]);
+
+        let mut agent = Agent::new(AgentConfig {
+            model: Some(model),
+            retry_base_delay: Some(Duration::from_secs(10)),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let abort = agent.abort_handle();
+        agent.subscribe(move |ev| {
+            if let AgentEvent::StatusNotice { metadata, .. } = ev
+                && metadata
+                    .as_ref()
+                    .and_then(|m| m.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("provider_error_retry")
+            {
+                abort.abort();
+            }
+        });
+
+        let started = Instant::now();
+        let res = agent.run("hi").await;
+        assert_eq!(res.status, AgentRunStatus::Aborted);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn overflow_nothing_to_compact_and_recovery_failed_messages() {
+        // 1. Nothing to compact (`prepare_turn` returns unchanged/unshrunk messages).
+        let noop_prepare = prepare_turn_handler(|ctx| async move {
+            Some(AgentPrepareTurnResult {
+                messages: Some(ctx.messages),
+                system_prompt: None,
+            })
+        });
+        let model1 = ScriptedModel::new(vec![vec![AgentModelEvent::Finish {
+            reason: AgentModelFinishReason::Error,
+            request_id: None,
+            error: Some("context_length_exceeded".into()),
+            error_class: Some(ProviderErrorClass::ContextWindowExceeded),
+            error_retryable: Some(false),
+        }]]);
+
+        let mut agent1 = Agent::new(AgentConfig {
+            model: Some(model1),
+            prepare_turn: Some(noop_prepare),
+            ..Default::default()
+        })
+        .unwrap();
+        let res1 = agent1.run("too big").await;
+        assert_eq!(res1.status, AgentRunStatus::Failed);
+        assert!(
+            res1.error
+                .unwrap()
+                .contains(CONTEXT_WINDOW_OVERFLOW_NOTHING_TO_COMPACT_MESSAGE)
+        );
+
+        // 2. Second consecutive overflow after compaction fails with `RECOVERY_FAILED`.
+        let shrinking_prepare = prepare_turn_handler(|ctx| async move {
+            if !ctx.overflow_recovery {
+                return None;
+            }
+            Some(AgentPrepareTurnResult {
+                messages: Some(vec![AgentMessage::user("s")]),
+                system_prompt: None,
+            })
+        });
+        let model2 = ScriptedModel::new(vec![
+            vec![AgentModelEvent::Finish {
+                reason: AgentModelFinishReason::Error,
+                request_id: None,
+                error: Some("overflow 1".into()),
+                error_class: Some(ProviderErrorClass::ContextWindowExceeded),
+                error_retryable: Some(false),
+            }],
+            vec![AgentModelEvent::Finish {
+                reason: AgentModelFinishReason::Error,
+                request_id: None,
+                error: Some("overflow 2".into()),
+                error_class: Some(ProviderErrorClass::ContextWindowExceeded),
+                error_retryable: Some(false),
+            }],
+        ]);
+
+        let mut agent2 = Agent::new(AgentConfig {
+            model: Some(model2),
+            prepare_turn: Some(shrinking_prepare),
+            ..Default::default()
+        })
+        .unwrap();
+        let res2 = agent2.run("much longer initial input message").await;
+        assert_eq!(res2.status, AgentRunStatus::Failed);
+        assert!(
+            res2.error
+                .unwrap()
+                .contains(CONTEXT_WINDOW_OVERFLOW_RECOVERY_FAILED_MESSAGE)
+        );
+    }
+
+    #[tokio::test]
+    async fn max_tokens_exhausts_after_three_nudges() {
+        let model = ScriptedModel::new(vec![
+            vec![text("p1"), finish(AgentModelFinishReason::MaxTokens)],
+            vec![text("p2"), finish(AgentModelFinishReason::MaxTokens)],
+            vec![text("p3"), finish(AgentModelFinishReason::MaxTokens)],
+            vec![text("p4"), finish(AgentModelFinishReason::MaxTokens)],
+        ]);
+        let mut agent = agent_with(model.clone());
+        let res = agent.run("long").await;
+        assert_eq!(res.status, AgentRunStatus::Failed);
+        assert_eq!(
+            res.error.as_deref(),
+            Some(MAX_TOKENS_INCOMPLETE_TURN_MESSAGE)
+        );
+        assert_eq!(res.iterations, 4);
     }
 }

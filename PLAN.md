@@ -12,7 +12,7 @@ Sontoloyo adalah AI Agent SDK berbasis Rust yang mencontoh harness SDK cline
 | `@cline/agents`     | `sontoloyo::agent`     | Loop agent stateless: iterasi, event, (nanti) tools & hooks       |
 | `@cline/core`       | `sontoloyo::core` (*)  | Stateful: session, storage, default tools, compaction             |
 
-(*) belum dibuat. Untuk sementara semua modul ada di satu crate; nanti bisa
+(*) sedang dikembangkan. Untuk sementara semua modul ada di satu crate; nanti bisa
 dipecah menjadi cargo workspace (`sontoloyo-shared`, `-llms`, `-agents`, `-core`)
 dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← core`).
 
@@ -62,19 +62,23 @@ dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← 
       `policy_dependencies`, `request_tool_approval` (`approval_handler`), dan `TOOL_REJECTION_SUFFIX`.
 - [x] Contoh `examples/hooks_and_plugins.rs` + unit & HTTP integration tests.
 
-### Tahap 4 — Ketahanan (robustness)
-- Retry error provider yang transient (backoff, abortable delay).
-- Klasifikasi error: `context_window_exceeded`, `auth`, `unknown`.
-- Recovery `max-tokens` dan overflow context window.
-- Steering: `consume_pending_user_message`, `notify_pending_user_message`.
+### Tahap 4 — Ketahanan (robustness) ✅ selesai
+- [x] Retry error provider sementara dengan backoff yang dapat dibatalkan.
+- [x] Klasifikasi error: `context_window_exceeded`, `auth`, `unknown`.
+- [x] Recovery overflow context window melalui `prepare_turn`; recovery `max-tokens`
+      dengan pemadatan konteks atau permintaan respons lebih ringkas.
+- [x] Steering: `consume_pending_user_message` untuk mengambil pesan tertunda dan
+      `notify_pending_user_message` untuk menginterupsi stream aktif.
+- [x] Contoh `examples/robustness_and_steering.rs`, unit test, dan integration test HTTP.
 
-### Tahap 5 — Provider tambahan (`llms`)
+### Tahap 5 — Provider tambahan (`llms`) — ditunda
 - Provider native: Anthropic, Gemini, OpenAI Responses, OpenRouter, Ollama.
 - Katalog model (`ModelInfo`: context window, harga, kapabilitas) & perhitungan biaya.
 
-### Tahap 6 — Core (stateful)
+### Tahap 6 — Core (stateful) — sedang dikerjakan
 - Default host tools: baca/tulis file, shell, search, web fetch.
-- Session & persistence transcript, compaction konteks.
+- [x] Simpan/muat transcript sesi lokal dan pulihkan ke `Agent` melalui `core`.
+- [ ] Compaction konteks.
 - Sub-agent / spawn, MCP.
 
 ### Tahap 7 — Packaging

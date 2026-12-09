@@ -287,6 +287,23 @@ where
 }
 
 // =============================================================================
+// User Steering (`consumePendingUserMessage`)
+// =============================================================================
+
+pub type ConsumePendingUserMessageHandler =
+    Arc<dyn Fn() -> BoxFuture<'static, Option<String>> + Send + Sync>;
+
+/// Wrap an async closure into a [`ConsumePendingUserMessageHandler`] for
+/// `AgentConfig::consume_pending_user_message`.
+pub fn pending_user_message_handler<F, Fut>(handler: F) -> ConsumePendingUserMessageHandler
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Option<String>> + Send + 'static,
+{
+    Arc::new(move || Box::pin(handler()))
+}
+
+// =============================================================================
 // Runtime Hook Contexts & Results
 // =============================================================================
 

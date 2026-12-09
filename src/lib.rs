@@ -52,6 +52,7 @@
 //! ```
 
 pub mod agent;
+pub mod core;
 pub mod error;
 pub mod hooks;
 pub mod llms;
@@ -59,7 +60,13 @@ pub mod tool;
 pub mod types;
 
 pub use agent::{
-    AbortHandle, Agent, AgentConfig, AgentEventListener, AgentRuntime, SubscriptionId, create_agent,
+    AbortHandle, Agent, AgentConfig, AgentEventListener, AgentRuntime,
+    CONTENT_FILTER_EMPTY_TURN_MESSAGE, CONTEXT_WINDOW_OVERFLOW_NO_RECOVERY_MESSAGE,
+    CONTEXT_WINDOW_OVERFLOW_NOTHING_TO_COMPACT_MESSAGE,
+    CONTEXT_WINDOW_OVERFLOW_RECOVERY_FAILED_MESSAGE, MAX_TOKENS_INCOMPLETE_TURN_MESSAGE,
+    MAX_TOKENS_RECOVERY_LIMIT, MAX_TOKENS_RECOVERY_NUDGE, PROVIDER_ERROR_MAX_RETRIES,
+    PROVIDER_ERROR_RETRY_BASE_DELAY_MS, PROVIDER_ERROR_RETRY_MAX_DELAY_MS, SteerHandle,
+    SubscriptionId, create_agent,
 };
 pub use error::AgentError;
 pub use hooks::{
@@ -68,12 +75,16 @@ pub use hooks::{
     AgentBeforeToolContext, AgentBeforeToolResult, AgentPrepareTurnContext, AgentPrepareTurnResult,
     AgentRunLifecycleContext, AgentRunStartResult, AgentRuntimeHooks, AgentRuntimePlugin,
     AgentRuntimePluginContext, AgentRuntimePluginSetup, AgentStopControl, BeforeModelHook,
-    BeforeRunHook, BeforeToolHook, FunctionPlugin, OnEventHook, PrepareTurnHandler,
-    TOOL_REJECTION_SUFFIX, ToolApprovalHandler, ToolApprovalRequest, ToolApprovalResult,
-    ToolPolicy, USER_REJECTED_TOOL_REASON, approval_handler, create_plugin, prepare_turn_handler,
-    resolve_tool_policy, try_approval_handler,
+    BeforeRunHook, BeforeToolHook, ConsumePendingUserMessageHandler, FunctionPlugin, OnEventHook,
+    PrepareTurnHandler, TOOL_REJECTION_SUFFIX, ToolApprovalHandler, ToolApprovalRequest,
+    ToolApprovalResult, ToolPolicy, USER_REJECTED_TOOL_REASON, approval_handler, create_plugin,
+    pending_user_message_handler, prepare_turn_handler, resolve_tool_policy, try_approval_handler,
 };
-pub use llms::{ProviderConfig, create_model};
+pub use llms::{
+    ProviderConfig, classify_http_error, classify_provider_error, classify_provider_error_value,
+    create_model, is_retryable_http_status, is_retryable_provider_error,
+    is_retryable_provider_error_value,
+};
 pub use tool::{
     AgentTool, AgentToolContext, FunctionTool, ToolError, create_tool,
     normalize_json_like_strings_for_schema, normalize_tool_input_schema, try_create_tool,
