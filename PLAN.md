@@ -90,6 +90,10 @@ dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← 
       menunggu respons user tanpa batas timeout (tetap responsif terhadap `abort()`), tanpa retry,
       validasi jawaban kosong/dibatalkan, injeksi `<hook_context source="ToolSuccess">` otomatis,
       serta dukungan jawaban teks verbatim maupun multimodal (teks + lampiran gambar).
+- [x] Host tool penyelesaian terminal opt-in `submit_and_exit`: untuk mode otonom/non-interaktif
+      (dipasangkan dengan `CompletionPolicy::require_tool()` dan eksklusif dari `ask_question`),
+      validasi `summary` (≥ 10 karakter) + `verified`, `lifecycle.completes_run = true`,
+      timeout default `15s`, tanpa retry, serta dukungan verifier kustom (`VerifySubmitExecutor`).
 - [x] Simpan/muat transcript sesi lokal dan pulihkan ke `Agent` melalui `core`.
 - [x] Compaction per request mengacu pada `cline/sdk/packages/core/src/extensions/context`:
       strategi basic mempertahankan prompt dan merangkum aktivitas yang dibuang;

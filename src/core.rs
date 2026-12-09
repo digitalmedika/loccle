@@ -49,6 +49,19 @@
 //!     ..Default::default()
 //! };
 //! ```
+//!
+//! For autonomous / non-interactive runs, register `submit_and_exit_tool()` instead of
+//! `ask_question_tool(...)` (matching Cline's `createDefaultTools`) and pair it with
+//! [`crate::CompletionPolicy::require_tool()`] so the run only finishes after an explicit
+//! `submit_and_exit` call:
+//! ```
+//! use sontoloyo::{AgentConfig, CompletionPolicy, core::submit_and_exit_tool};
+//! let config = AgentConfig {
+//!     tools: vec![submit_and_exit_tool().arced()],
+//!     completion_policy: Some(CompletionPolicy::require_tool()),
+//!     ..Default::default()
+//! };
+//! ```
 
 use crate::{Agent, AgentMessage};
 use serde::{Deserialize, Serialize};
@@ -84,6 +97,12 @@ pub use skills::{
     format_skill_invocation, format_skill_root, parse_agent_skill_markdown,
     parse_skill_config_from_markdown, resolve_skills_search_paths, skills_tool,
     skills_tool_for_workspace, skills_tool_with_options, strip_skill_roots,
+};
+mod submit_and_exit;
+pub use submit_and_exit::{
+    SUBMIT_AND_EXIT_DESCRIPTION, SubmitAndExitOptions, SubmitInput, VerifySubmitExecutor,
+    submit_and_exit_tool, submit_and_exit_tool_with_handler, submit_and_exit_tool_with_options,
+    try_submit_and_exit_tool,
 };
 mod web_fetch;
 pub use web_fetch::{WebFetchOptions, fetch_web_content_tool, fetch_web_content_tool_with_options};
