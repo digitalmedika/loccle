@@ -276,6 +276,43 @@ fn encode_message(message: &AgentMessage, out: &mut Vec<Value>, images: &mut Vec
     }
 }
 
+fn is_content_parts_array(parts: &[Value]) -> bool {
+    !parts.is_empty()
+        && parts.iter().all(|part| {
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("text" | "image")
+            )
+        })
+}
+
+fn extract_images_from_parts(
+    parts: &mut [Value],
+    tool_call_id: &str,
+    label: &str,
+    images: &mut Vec<Value>,
+) {
+    for part in parts {
+        if part["type"] != "image" {
+            continue;
+        }
+        let (Some(mime), Some(data)) = (part["mediaType"].as_str(), part["data"].as_str()) else {
+            continue;
+        };
+        if !matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) {
+            continue;
+        }
+        images.push(json!({"type":"text", "text":format!("Image from {tool_call_id} ({label})")}));
+        images.push(
+            json!({"type":"image_url", "image_url":{"url":format!("data:{mime};base64,{data}")}}),
+        );
+        *part = json!({"type":"text", "text":"(see following user message for image)"});
+    }
+}
+
 fn encode_tool_results(message: &AgentMessage, out: &mut Vec<Value>, images: &mut Vec<Value>) {
     for res in message.tool_results() {
         let content = match &res.output {
@@ -290,28 +327,14 @@ fn encode_tool_results(message: &AgentMessage, out: &mut Vec<Value>, images: &mu
                     let Some(parts) = row.get_mut("result").and_then(Value::as_array_mut) else {
                         continue;
                     };
-                    for part in parts {
-                        if part["type"] != "image" {
-                            continue;
-                        }
-                        let (Some(mime), Some(data)) =
-                            (part["mediaType"].as_str(), part["data"].as_str())
-                        else {
-                            continue;
-                        };
-                        if !matches!(
-                            mime,
-                            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-                        ) {
-                            continue;
-                        }
-                        images.push(json!({"type":"text", "text":format!("Image from {} ({query})", res.tool_call_id)}));
-                        images.push(json!({"type":"image_url", "image_url":{"url":format!("data:{mime};base64,{data}")}}));
-                        *part =
-                            json!({"type":"text", "text":"(see following user message for image)"});
-                    }
+                    extract_images_from_parts(parts, &res.tool_call_id, &query, images);
                 }
                 Value::Array(rows).to_string()
+            }
+            Value::Array(parts) if res.is_error != Some(true) && is_content_parts_array(parts) => {
+                let mut parts = parts.clone();
+                extract_images_from_parts(&mut parts, &res.tool_call_id, &res.tool_name, images);
+                Value::Array(parts).to_string()
             }
             other => other.to_string(),
         };
@@ -511,6 +534,45 @@ mod tests {
             "data:image/png;base64,AQID"
         );
         assert_eq!(messages[3]["content"], "next");
+    }
+
+    #[test]
+    fn direct_multimodal_tool_result_splits_images_into_following_user_message() {
+        let ask_reply = AgentMessage::tool_result(AgentToolResultPart {
+            tool_call_id: "q1".into(),
+            tool_name: "ask_question".into(),
+            output: json!([
+                {"type": "text", "text": "Use this layout"},
+                {"type": "image", "mediaType": "image/webp", "data": "UklGRg=="}
+            ]),
+            is_error: None,
+        });
+        let request = AgentModelRequest {
+            system_prompt: None,
+            tools: vec![],
+            options: Map::new(),
+            messages: vec![ask_reply],
+        };
+        let body = build_chat_completions_body("vision", &request);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "tool");
+        assert_eq!(messages[0]["tool_call_id"], "q1");
+        assert!(
+            !messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("UklGRg==")
+        );
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(
+            messages[1]["content"][0]["text"],
+            "Image from q1 (ask_question)"
+        );
+        assert_eq!(
+            messages[1]["content"][1]["image_url"]["url"],
+            "data:image/webp;base64,UklGRg=="
+        );
     }
 
     #[test]

@@ -30,12 +30,22 @@
 //!
 //! Register `fetch_web_content_tool()` for batched HTTP/HTTPS retrieval with
 //! HTML-to-text conversion, JSON pretty-printing, and per-request failure isolation,
-//! and `skills_tool()` to discover and execute `SKILL.md` instructions dynamically:
+//! `skills_tool()` to discover and execute `SKILL.md` instructions dynamically,
+//! and `ask_question_tool(...)` to prompt the user with a clarifying question and
+//! 2–5 selectable options without timing out:
 //! ```
-//! use sontoloyo::{AgentConfig, core::{fetch_web_content_tool, skills_tool}};
+//! use sontoloyo::{
+//!     AgentConfig,
+//!     core::{ask_question_tool, fetch_web_content_tool, skills_tool},
+//! };
+//! let ask = ask_question_tool(|_question, options, _ctx| async move { options[0].clone() });
 //! let config = AgentConfig {
 //!     cwd: Some(std::env::current_dir().unwrap()),
-//!     tools: vec![fetch_web_content_tool().arced(), skills_tool().arced()],
+//!     tools: vec![
+//!         fetch_web_content_tool().arced(),
+//!         skills_tool().arced(),
+//!         ask.arced(),
+//!     ],
 //!     ..Default::default()
 //! };
 //! ```
@@ -45,6 +55,13 @@ use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
 
 mod apply_patch;
+mod ask_question;
+pub use ask_question::{
+    ASK_QUESTION_DESCRIPTION, ASK_QUESTION_EMPTY_ANSWER_ERROR, ASK_QUESTION_SUCCESS_CONTEXT,
+    AskQuestionAnswer, AskQuestionContentPart, AskQuestionExecutor, AskQuestionInput,
+    ask_question_tool, ask_question_tool_with_executor, try_ask_question_tool,
+    validate_ask_question_answer,
+};
 mod edit_fs;
 mod editor;
 mod patch_parser;

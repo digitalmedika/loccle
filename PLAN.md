@@ -86,6 +86,10 @@ dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← 
       (konversi HTML-ke-teks, pretty-print JSON, batas ukuran/karakter, isolasi error per URL)
       serta penemuan/eksekusi `SKILL.md` (workspace, global, managed plugin `managed.json`,
       Agent Plugin `plugin.json` tervalidasi ketat, dan deskripsi `Available skills:` dinamis per turn).
+- [x] Host tool opt-in `ask_question`: pertanyaan klarifikasi tunggal dengan 2–5 opsi jawaban,
+      menunggu respons user tanpa batas timeout (tetap responsif terhadap `abort()`), tanpa retry,
+      validasi jawaban kosong/dibatalkan, injeksi `<hook_context source="ToolSuccess">` otomatis,
+      serta dukungan jawaban teks verbatim maupun multimodal (teks + lampiran gambar).
 - [x] Simpan/muat transcript sesi lokal dan pulihkan ke `Agent` melalui `core`.
 - [x] Compaction per request mengacu pada `cline/sdk/packages/core/src/extensions/context`:
       strategi basic mempertahankan prompt dan merangkum aktivitas yang dibuang;
