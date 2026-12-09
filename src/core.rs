@@ -17,10 +17,27 @@
 //! Successful image reads put the file bytes in the transcript and send them
 //! to the configured model, so only enable this tool for appropriate workspaces.
 
+//! For writing, register **one** editing interface, as in Cline: `editor_tool()`
+//! for exact replacements and line insertions, or `apply_patch_tool()` for
+//! contextual multi-file changes. Neither is registered by default.
+//! ```
+//! use sontoloyo::{AgentConfig, core::editor_tool};
+//! let config = AgentConfig { tools: vec![editor_tool().arced()], ..Default::default() };
+//! ```
+//! Both accept workspace-relative paths and absolute paths under `cwd`.
+//! They reject symbolic links below the workspace root. Use tool approval for
+//! edits that require user review; `cwd` is not a security sandbox.
+
 use crate::{Agent, AgentMessage};
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
 
+mod apply_patch;
+mod edit_fs;
+mod editor;
+mod patch_parser;
+pub use apply_patch::apply_patch_tool;
+pub use editor::editor_tool;
 mod agentic;
 mod basic;
 mod command_capture;

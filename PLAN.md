@@ -80,7 +80,9 @@ dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← 
       (PNG, JPEG, GIF, WebP) sebagai input multimodal untuk model yang mendukungnya.
 - [x] Host tool opt-in `search_codebase`: batch regex dengan hasil per query, lokasi, dan konteks baris.
 - [x] Host tool opt-in `run_commands`: batch shell non-interaktif di cwd, hasil per perintah, tanpa retry.
-- [ ] Host tools lainnya: tulis file, web fetch.
+- [x] Host tool tulis opt-in mengikuti Cline: pilih `apply_patch` untuk patch berbasis konteks
+      (add/update/move/delete), atau `editor` untuk create/replace/insert. Keduanya tanpa retry.
+- [ ] Host tool lainnya: web fetch.
 - [x] Simpan/muat transcript sesi lokal dan pulihkan ke `Agent` melalui `core`.
 - [x] Compaction per request mengacu pada `cline/sdk/packages/core/src/extensions/context`:
       strategi basic mempertahankan prompt dan merangkum aktivitas yang dibuang;
