@@ -82,8 +82,9 @@ dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← 
       strategi basic mempertahankan prompt dan merangkum aktivitas yang dibuang;
       strategi agentic memakai model peringkas. `auto_basic_compaction` memperhitungkan
       batas input, system prompt, schema tool, dan usage sebelumnya. Sliding window hanya alternatif.
-- [ ] Paritas session Cline: simpan hasil compaction untuk digunakan kembali lintas request,
-      dan uji proyeksi dengan fixture session Cline. Saat ini transcript asli tetap utuh.
+- [x] `persisted_compaction` menyimpan proyeksi di sidecar lokal untuk digunakan kembali
+      lintas request dan saat sesi dipulihkan. Fixture sesi Cline menguji pemulihan prefix
+      dan penyambungan pesan baru tanpa mengubah transcript asli. Format sidecar khusus SDK ini.
 - Sub-agent / spawn, MCP.
 
 ### Tahap 7 — Packaging

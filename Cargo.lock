@@ -1199,6 +1199,7 @@ version = "0.1.0"
 dependencies = [
  "async-stream",
  "async-trait",
+ "aws-lc-rs",
  "dotenvy",
  "futures",
  "reqwest",

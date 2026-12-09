@@ -7,8 +7,12 @@ use std::{fs, io, path::Path};
 mod agentic;
 mod basic;
 mod merge;
+mod session;
+#[cfg(test)]
+mod session_fixture_tests;
 pub use agentic::agentic_compaction;
 pub use basic::{auto_basic_compaction, basic_compaction};
+pub use session::persisted_compaction;
 
 /// Alternative, non-Cline policy. Build an opt-in request projection for `AgentConfig::prepare_turn`.
 /// Keep the latest `keep_turns` user messages (at least one) and everything
@@ -56,6 +60,16 @@ struct Transcript {
 /// Save only the conversation, not credentials, tools, or runtime configuration.
 /// The parent directory must exist. Replace the previous file only after writing succeeds.
 pub fn save_transcript(path: &Path, messages: &[AgentMessage]) -> io::Result<()> {
+    write_json_atomic(path, &serde_json::json!({"version":1,"messages":messages}))
+}
+
+fn write_json_atomic(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    if path.file_name().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a file path",
+        ));
+    }
     let tmp = path.with_file_name(crate::types::create_uid(".transcript"));
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -64,10 +78,7 @@ pub fn save_transcript(path: &Path, messages: &[AgentMessage]) -> io::Result<()>
     let file = opts.open(&tmp)?;
     let result = (|| {
         let mut writer = io::BufWriter::new(file);
-        serde_json::to_writer(
-            &mut writer,
-            &serde_json::json!({"version":1,"messages":messages}),
-        )?;
+        serde_json::to_writer(&mut writer, value)?;
         io::Write::flush(&mut writer)?;
         drop(writer);
         fs::rename(&tmp, path)
