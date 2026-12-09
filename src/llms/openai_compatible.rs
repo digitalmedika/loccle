@@ -1,7 +1,7 @@
-//! Provider OpenAI-compatible (Chat Completions API dengan streaming SSE).
+//! OpenAI-compatible provider (Chat Completions API with SSE streaming).
 //!
-//! Dipakai untuk `providerId = "openai-compatible"` (wajib `baseUrl`) dan
-//! `providerId = "openai"` (default `https://api.openai.com/v1`).
+//! Used for `providerId = "openai-compatible"` (requires `baseUrl`) and
+//! `providerId = "openai"` (defaults to `https://api.openai.com/v1`).
 
 use std::collections::HashMap;
 
@@ -61,7 +61,7 @@ impl OpenAICompatibleModel {
         })
     }
 
-    /// Body request Chat Completions untuk sebuah `AgentModelRequest`.
+    /// Build the Chat Completions request body for an `AgentModelRequest`.
     pub fn build_body(&self, request: &AgentModelRequest) -> Value {
         build_chat_completions_body(&self.model_id, request)
     }
@@ -188,7 +188,7 @@ fn encode_message(message: &AgentMessage, out: &mut Vec<Value>) {
         AgentMessageRole::User => {
             let text = message.text();
             out.push(json!({ "role": "user", "content": text }));
-            // Tool result yang terselip di pesan user tetap dikirim sebagai role `tool`.
+            // Any tool results attached to a user message are still sent with role `tool`.
             encode_tool_results(message, out);
         }
         AgentMessageRole::Assistant => {
@@ -262,15 +262,15 @@ pub(crate) struct ChunkState {
 }
 
 impl ChunkState {
-    /// Ubah satu payload SSE (JSON chunk) menjadi event model. `Err` berarti
-    /// provider mengirim error di tengah stream.
+    /// Convert a single SSE payload (JSON chunk) into model events. `Err` indicates
+    /// the provider sent an inline error mid-stream.
     pub(crate) fn handle_payload(
         &mut self,
         payload: &str,
     ) -> Result<Vec<AgentModelEvent>, (String, ProviderErrorClass)> {
         let chunk: Value = match serde_json::from_str(payload) {
             Ok(v) => v,
-            // Abaikan payload non-JSON (keep-alive dsb.).
+            // Ignore non-JSON payloads (e.g. keep-alive frames).
             Err(_) => return Ok(Vec::new()),
         };
 

@@ -1,4 +1,4 @@
-//! Kontrak tipe dasar agent runtime (padanan `@cline/shared/src/agent.ts`).
+//! Core agent runtime contract types (equivalent to `@cline/shared/src/agent.ts`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -108,7 +108,7 @@ pub struct AgentUsage {
 }
 
 impl AgentUsage {
-    /// Akumulasi usage dari satu request model ke total run.
+    /// Accumulate usage from a single model request into the run total.
     pub fn add(&mut self, other: &AgentUsage) {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
@@ -122,7 +122,7 @@ impl AgentUsage {
         }
     }
 
-    /// Selisih usage antara sebelum dan sesudah satu panggilan model (untuk `message.metrics`).
+    /// Usage delta between before and after a single model call (for `message.metrics`).
     pub fn delta_since(&self, start: &AgentUsage) -> Option<AgentUsage> {
         let input_tokens = self.input_tokens.saturating_sub(start.input_tokens);
         let output_tokens = self.output_tokens.saturating_sub(start.output_tokens);
@@ -171,7 +171,7 @@ pub struct AgentMessage {
     pub id: String,
     pub role: AgentMessageRole,
     pub content: Vec<AgentMessagePart>,
-    /// Unix epoch dalam milidetik.
+    /// Unix epoch timestamp in milliseconds.
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Map<String, Value>>,
@@ -217,7 +217,7 @@ impl AgentMessage {
         )
     }
 
-    /// Gabungan semua part teks dalam pesan.
+    /// Concatenation of all text parts in this message.
     pub fn text(&self) -> String {
         self.content
             .iter()
@@ -229,7 +229,7 @@ impl AgentMessage {
             .join("")
     }
 
-    /// Gabungan semua part reasoning (yang tidak di-redact) dalam pesan.
+    /// Concatenation of all non-redacted reasoning parts in this message.
     pub fn reasoning_text(&self) -> String {
         self.content
             .iter()
@@ -262,7 +262,7 @@ impl AgentMessage {
 // Run input
 // =============================================================================
 
-/// Input untuk `Agent::run`: string, satu pesan, atau beberapa pesan.
+/// Input for `Agent::run`: a string, a single message, or a list of messages.
 #[derive(Debug, Clone)]
 pub enum AgentRunInput {
     Text(String),
@@ -333,7 +333,7 @@ pub struct AgentRuntimeStateSnapshot {
 // Tools & Completion Policy
 // =============================================================================
 
-/// Mode eksekusi tool: berurutan atau paralel untuk panggilan bersebelahan.
+/// Tool execution mode: sequential or parallel for adjacent calls.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolExecutionMode {
@@ -351,7 +351,7 @@ pub enum ToolResultPolicy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentToolLifecycle {
-    /// Bila `true`, keberhasilan pemanggilan tool ini langsung menyelesaikan run.
+    /// When `true`, a successful call to this tool completes the current run immediately.
     #[serde(default)]
     pub completes_run: bool,
 }
@@ -394,16 +394,16 @@ pub struct AgentToolResult<T = Value> {
     pub metadata: Option<Map<String, Value>>,
 }
 
-/// Callback guard penyelesaian run ketika model berhenti tanpa tool call.
-/// Mengembalikan `Some(reminder)` jika run belum boleh selesai.
+/// Guard callback invoked when the model stops without tool calls.
+/// Return `Some(reminder)` if the run should not finish yet.
 pub type CompletionGuard = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// Kebijakan penyelesaian run (padanan `AgentRuntimeConfig::completionPolicy` di cline).
+/// Run completion policy (equivalent to `AgentRuntimeConfig::completionPolicy` in Cline).
 #[derive(Clone, Default)]
 pub struct CompletionPolicy {
-    /// Wajibkan model memanggil salah satu tool dengan `lifecycle.completes_run = true`.
+    /// Require the model to call a tool with `lifecycle.completes_run = true`.
     pub require_completion_tool: bool,
-    /// Guard tambahan saat model menghasilkan turn tanpa tool call.
+    /// Additional guard checked when a turn produces no tool calls.
     pub completion_guard: Option<CompletionGuard>,
 }
 
@@ -435,11 +435,11 @@ pub struct AgentModelRequest {
     pub system_prompt: Option<String>,
     pub messages: Vec<AgentMessage>,
     pub tools: Vec<AgentToolDefinition>,
-    /// Opsi tambahan yang di-merge ke body request (mis. `temperature`).
+    /// Extra options merged into the request body (e.g. `temperature`).
     pub options: Map<String, Value>,
 }
 
-/// Alasan model berhenti menghasilkan output.
+/// Why a model turn stopped producing output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentModelFinishReason {
@@ -460,7 +460,7 @@ pub enum ProviderErrorClass {
     Unknown,
 }
 
-/// Event yang di-stream oleh `AgentModel`.
+/// Event streamed by an `AgentModel`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentModelEvent {
     TextDelta {
@@ -488,10 +488,10 @@ pub enum AgentModelEvent {
     },
 }
 
-/// Adapter model: satu-satunya kontrak antara loop agent dan provider LLM.
+/// Model adapter: the single contract between the agent loop and an LLM provider.
 ///
-/// Kesalahan provider tidak dilempar, melainkan dilaporkan lewat event
-/// `Finish { reason: Error, .. }` (sama seperti cline).
+/// Provider errors are not thrown; they are surfaced via a
+/// `Finish { reason: Error, .. }` event (matching Cline).
 pub trait AgentModel: Send + Sync {
     fn stream(&self, request: AgentModelRequest) -> BoxStream<'static, AgentModelEvent>;
 }
@@ -532,7 +532,7 @@ pub enum AgentEvent {
         finish_reason: AgentModelFinishReason,
         snapshot: AgentRuntimeStateSnapshot,
     },
-    /// Sinyal progres saat model men-stream argumen tool call (dibatasi maks. 1x/detik).
+    /// Progress signal while the model streams tool-call arguments (throttled to at most 1/sec).
     ToolCallDelta {
         iteration: u32,
         snapshot: AgentRuntimeStateSnapshot,
@@ -603,7 +603,7 @@ impl AgentEvent {
 pub struct AgentRunResult {
     pub agent_id: String,
     pub run_id: String,
-    /// `Completed`, `Aborted`, atau `Failed`.
+    /// `Completed`, `Aborted`, or `Failed`.
     pub status: AgentRunStatus,
     pub iterations: u32,
     pub output_text: String,
@@ -623,7 +623,7 @@ pub(crate) fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// ID unik sederhana: `<prefix>_<timestamp-hex><counter-hex>`.
+/// Simple unique ID: `<prefix>_<timestamp-hex><counter-hex>`.
 pub(crate) fn create_uid(prefix: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);

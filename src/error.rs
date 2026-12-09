@@ -1,7 +1,7 @@
 use thiserror::Error;
 
-/// Error konfigurasi/konstruksi. Kegagalan saat run tidak memakai tipe ini,
-/// melainkan dilaporkan lewat `AgentRunResult { status: Failed, error, .. }`.
+/// Configuration/construction error. Failures during a run do not use this type;
+/// they are reported via `AgentRunResult { status: Failed, error, .. }`.
 #[derive(Debug, Error)]
 pub enum AgentError {
     #[error("invalid configuration: {0}")]

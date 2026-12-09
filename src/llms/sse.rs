@@ -1,7 +1,7 @@
-//! Parser Server-Sent Events minimal untuk response streaming.
+//! Minimal Server-Sent Events parser for streaming responses.
 
-/// Parser SSE inkremental. Masukkan potongan byte dengan [`SseParser::push`],
-/// keluarannya adalah payload `data:` dari setiap event yang sudah lengkap.
+/// Incremental SSE parser. Feed byte chunks via [`SseParser::push`];
+/// each returned string is the `data:` payload of a completed event.
 #[derive(Debug, Default)]
 pub struct SseParser {
     buffer: Vec<u8>,
@@ -28,7 +28,7 @@ impl SseParser {
         events
     }
 
-    /// Kirim sisa buffer saat stream berakhir tanpa baris kosong penutup.
+    /// Flush any remaining buffered event when the stream ends without a trailing blank line.
     pub fn finish(&mut self) -> Vec<String> {
         let mut events = Vec::new();
         if !self.buffer.is_empty() {
@@ -49,7 +49,7 @@ impl SseParser {
             self.data_lines
                 .push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
         }
-        // Field lain (`event:`, `id:`, `retry:`, komentar `:`) diabaikan.
+        // Other fields (`event:`, `id:`, `retry:`, comments `:`) are ignored.
     }
 
     fn dispatch(&mut self, events: &mut Vec<String>) {

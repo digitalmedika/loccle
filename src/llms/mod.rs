@@ -1,7 +1,7 @@
-//! Lapisan provider/model (padanan `@cline/llms`).
+//! Provider/model layer (equivalent to `@cline/llms`).
 //!
-//! `create_model` berperan seperti `createGateway({ providerConfigs }).createAgentModel(...)`
-//! di cline: mengubah `providerId` + kredensial menjadi `Arc<dyn AgentModel>`.
+//! `create_model` acts like `createGateway({ providerConfigs }).createAgentModel(...)`
+//! in Cline: turning a `providerId` and credentials into an `Arc<dyn AgentModel>`.
 
 pub mod openai_compatible;
 pub mod sse;
@@ -16,7 +16,7 @@ pub use openai_compatible::OpenAICompatibleModel;
 
 pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
-/// Konfigurasi satu provider.
+/// Configuration for a single provider.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderConfig {
     pub provider_id: String,
@@ -26,10 +26,10 @@ pub struct ProviderConfig {
     pub headers: HashMap<String, String>,
 }
 
-/// Provider yang saat ini didukung.
+/// Currently supported provider IDs.
 pub const SUPPORTED_PROVIDERS: &[&str] = &["openai-compatible", "openai"];
 
-/// Bangun `AgentModel` dari konfigurasi provider.
+/// Build an `AgentModel` from a provider configuration.
 pub fn create_model(config: ProviderConfig) -> Result<Arc<dyn AgentModel>, AgentError> {
     let model_id = config.model_id.trim().to_string();
     if model_id.is_empty() {

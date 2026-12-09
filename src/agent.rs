@@ -1,8 +1,8 @@
-//! Loop agent stateless (padanan `@cline/agents` `AgentRuntime`).
+//! Stateless agent loop (equivalent to `@cline/agents` `AgentRuntime`).
 //!
-//! Tahap 2: loop percakapan + tool calling lengkap (eksekusi sequential & parallel,
-//! timeout tool, streaming progress `tool-call-delta` / `tool-updated`, penanganan
-//! argumen JSON tidak valid tanpa menjatuhkan run, `success_context`, serta
+//! Stage 2: conversation loop + full tool calling (sequential & parallel execution,
+//! tool timeouts, streaming `tool-call-delta` / `tool-updated` progress, invalid JSON
+//! argument recovery without failing the run, `success_context`, and
 //! `lifecycle.completes_run` & `CompletionPolicy`).
 
 use std::collections::HashMap;
@@ -37,20 +37,20 @@ const TOOL_CALL_DELTA_INTERVAL: Duration = Duration::from_secs(1);
 
 pub type AgentEventListener = Arc<dyn Fn(&AgentEvent) + Send + Sync>;
 
-/// Alias `AgentRuntime` seperti di `@cline/agents` (`Agent` === `AgentRuntime`).
+/// `AgentRuntime` alias matching `@cline/agents` (`Agent` === `AgentRuntime`).
 pub type AgentRuntime = Agent;
 
-/// Factory function padanan `createAgent` / `createAgentRuntime` di cline.
+/// Factory function equivalent to `createAgent` / `createAgentRuntime` in Cline.
 pub fn create_agent(config: AgentConfig) -> Result<Agent, AgentError> {
     Agent::new(config)
 }
 
-/// Konfigurasi `Agent`.
+/// Configuration for `Agent`.
 ///
-/// Dua bentuk, seperti di cline:
-/// - **Provider form**: isi `provider_id`, `model_id`, `api_key`, `base_url`.
-/// - **Model form** (lanjutan): isi `model` dengan `Arc<dyn AgentModel>` buatan sendiri;
-///   field provider diabaikan (kecuali untuk `model_info` pesan).
+/// Two forms, matching Cline:
+/// - **Provider form**: supply `provider_id`, `model_id`, `api_key`, `base_url`.
+/// - **Model form** (advanced): supply a pre-built `Arc<dyn AgentModel>` via `model`;
+///   provider fields are ignored (except for tagging assistant `model_info`).
 #[derive(Default, Clone)]
 pub struct AgentConfig {
     pub provider_id: String,
@@ -64,31 +64,31 @@ pub struct AgentConfig {
     pub agent_id: Option<String>,
     pub conversation_id: Option<String>,
     pub system_prompt: Option<String>,
-    /// Opsi tambahan untuk body request model (mis. `temperature`, `max_tokens`).
+    /// Extra options merged into the model request body (e.g. `temperature`, `max_tokens`).
     pub model_options: Map<String, Value>,
-    /// Daftar tool yang dapat dipanggil oleh model.
+    /// Tools available for the model to call.
     pub tools: Vec<Arc<dyn AgentTool>>,
-    /// Mode eksekusi default untuk tool yang tidak menentukan `execution_mode` sendiri.
+    /// Default execution mode for tools that do not specify their own `execution_mode`.
     pub tool_execution: ToolExecutionMode,
-    /// Kebijakan penyelesaian run (`require_completion_tool`, `completion_guard`).
+    /// Run completion policy (`require_completion_tool`, `completion_guard`).
     pub completion_policy: Option<CompletionPolicy>,
-    /// Metadata tambahan yang diteruskan ke `AgentToolContext::metadata`.
+    /// Extra metadata forwarded to `AgentToolContext::metadata`.
     pub tool_context_metadata: Option<Map<String, Value>>,
-    /// Working directory opsional yang diteruskan ke `AgentToolContext::cwd`.
+    /// Optional working directory forwarded to `AgentToolContext::cwd`.
     pub cwd: Option<PathBuf>,
     pub initial_messages: Vec<AgentMessage>,
-    /// Batas iterasi per run. `None` = tanpa batas.
+    /// Maximum iterations per run. `None` means unlimited.
     pub max_iterations: Option<u32>,
 }
 
-/// Handle untuk membatalkan run yang sedang berjalan dari task lain.
+/// Handle for cancelling an in-flight run from another task.
 #[derive(Clone, Default)]
 pub struct AbortHandle {
     current: Arc<Mutex<Option<CancellationToken>>>,
 }
 
 impl AbortHandle {
-    /// Batalkan run aktif. Tidak berpengaruh bila tidak ada run.
+    /// Cancel the active run. No-op if no run is in progress.
     pub fn abort(&self) {
         if let Some(token) = self.current.lock().unwrap().as_ref() {
             token.cancel();
@@ -109,8 +109,8 @@ impl AbortHandle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubscriptionId(u64);
 
-/// Registry tool yang menjaga urutan registrasi (seperti JS `Map` di cline) sekaligus
-/// memberi pencarian berdasarkan nama secara langsung.
+/// Tool registry that preserves insertion order (matching JS `Map` in Cline)
+/// while providing O(1) lookup by name.
 #[derive(Default)]
 struct ToolRegistry {
     order: Vec<String>,
@@ -168,7 +168,7 @@ struct State {
     last_error_class: Option<ProviderErrorClass>,
 }
 
-/// Penyebab run berhenti sebelum selesai normal.
+/// Reason a run stopped before normal completion.
 enum Stop {
     Aborted,
     Failed(String),
@@ -276,22 +276,22 @@ impl Agent {
         &self.state.agent_id
     }
 
-    /// Daftarkan atau timpa tool setelah `Agent` dibuat.
+    /// Register or replace a tool after `Agent` construction.
     pub fn register_tool(&mut self, tool: impl Into<Arc<dyn AgentTool>>) -> Result<(), AgentError> {
         self.tools.register(tool.into())
     }
 
-    /// Jalankan satu run dengan input baru dari user.
+    /// Start a run with new user input.
     pub async fn run(&mut self, input: impl Into<AgentRunInput>) -> AgentRunResult {
         self.execute(Some(input.into())).await
     }
 
-    /// Lanjutkan percakapan tanpa menambah pesan user baru.
+    /// Continue the conversation without adding a new user message.
     pub async fn continue_run(&mut self) -> AgentRunResult {
         self.execute(None).await
     }
 
-    /// Daftarkan listener event. Kembalikan id untuk `unsubscribe`.
+    /// Subscribe to runtime events. Returns an ID for `unsubscribe`.
     pub fn subscribe<F>(&mut self, listener: F) -> SubscriptionId
     where
         F: Fn(&AgentEvent) + Send + Sync + 'static,
@@ -309,7 +309,7 @@ impl Agent {
         self.listeners.lock().unwrap().retain(|(lid, _)| *lid != id);
     }
 
-    /// Handle yang bisa di-clone dan dipakai dari task lain untuk `abort()`.
+    /// Cloneable handle that can be used from another task to call `abort()`.
     pub fn abort_handle(&self) -> AbortHandle {
         self.abort.clone()
     }
@@ -337,7 +337,7 @@ impl Agent {
         &self.state.messages
     }
 
-    /// Ganti percakapan dengan pesan tersimpan; listener, tools, & model dipertahankan.
+    /// Replace the conversation with persisted messages; listeners, tools, and model are preserved.
     pub fn restore(&mut self, messages: Vec<AgentMessage>) {
         self.abort();
         self.state.run_id = None;
@@ -405,8 +405,8 @@ impl Agent {
         result
     }
 
-    /// Mengembalikan `Ok(Some(output_text))` bila run diakhiri oleh terminal completion tool,
-    /// atau `Ok(None)` bila diakhiri oleh jawaban teks assistant biasa.
+    /// Returns `Ok(Some(output_text))` if the run ended via a terminal completion tool,
+    /// or `Ok(None)` if it ended with a normal assistant text response.
     async fn run_loop(
         &mut self,
         input: Option<AgentRunInput>,
@@ -436,7 +436,7 @@ impl Agent {
                 snapshot,
             });
 
-            // Reset error turn sebelumnya agar tidak bocor ke klasifikasi turn ini.
+            // Clear the previous turn's error state so it never leaks into this turn.
             self.state.last_error = None;
             self.state.last_error_class = None;
 
@@ -497,7 +497,7 @@ impl Agent {
                 return Ok(None);
             }
 
-            // Ada tool calls pada turn ini.
+            // Execute tool calls emitted in this turn.
             self.state.pending_tool_calls =
                 tool_calls.iter().map(|c| c.tool_call_id.clone()).collect();
 
@@ -648,7 +648,7 @@ impl Agent {
     }
 
     // -------------------------------------------------------------------------
-    // Tool preparation & execution (padanan `prepareToolExecution` & `executeToolCalls`)
+    // Tool preparation & execution (equivalent to `prepareToolExecution` & `executeToolCalls`)
     // -------------------------------------------------------------------------
 
     async fn execute_tool_calls(
@@ -683,8 +683,8 @@ impl Agent {
                 continue;
             }
 
-            // Hanya tool paralel yang bersebelahan yang berjalan bersamaan; tool sequential
-            // di antaranya menjadi pembatas urutan (persis seperti di cline).
+            // Only adjacent parallel tools overlap; any sequential tool acts as
+            // an ordering barrier (matching Cline).
             let start = index;
             while index < prepared.len()
                 && prepared[index]
@@ -1102,8 +1102,8 @@ pub(crate) fn format_hook_context_block(
 }
 
 fn neutralize_hook_context_tags(input: &str) -> String {
-    // Ganti `<hook_context` dan `</hook_context` (case-insensitive) menjadi `<\hook_context`
-    // dan `<\/hook_context` agar output tidak bisa menutup/memalsukan blok `<hook_context>`.
+    // Neutralize embedded `<hook_context` and `</hook_context` tags (case-insensitive)
+    // into `<\hook_context` and `<\/hook_context` so output cannot spoof or close the block.
     let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
@@ -1127,7 +1127,7 @@ fn neutralize_hook_context_tags(input: &str) -> String {
 }
 
 // =============================================================================
-// Assembly pesan assistant dari event stream
+// Assistant message assembly from model stream events
 // =============================================================================
 
 enum Slot {
@@ -1144,13 +1144,13 @@ struct ToolAssembly {
     metadata: Option<Value>,
 }
 
-/// Menyusun part pesan sesuai urutan kemunculannya di stream.
+/// Assembles message parts in the exact order they arrive from the stream.
 #[derive(Default)]
 struct MessageAssembler {
     slots: Vec<Slot>,
     tools: HashMap<String, ToolAssembly>,
-    /// Pemetaan `tool_call_id` -> key internal agar delta berulang dengan `tool_call_id` yang
-    /// sama tetap menyatu walaupun `index` tidak disertakan.
+    /// Maps `tool_call_id` -> internal key so repeated deltas sharing a `tool_call_id`
+    /// merge even when `index` is omitted.
     id_to_key: HashMap<String, String>,
     accumulated_text: String,
     accumulated_reasoning: String,
@@ -1383,9 +1383,9 @@ fn is_complete_json_container(text: &str) -> bool {
     )
 }
 
-/// Gabungkan potongan `input_text` tool call. Apabila `current` sudah berupa snapshot JSON
-/// utuh dan provider mengirim ulang snapshot JSON baru (dimulai `{` atau `[`), gantikan
-/// snapshot lama; selain itu sambungkan potongan string SSE seperti biasa.
+/// Merge streamed tool-call `input_text` fragments. If `current` is already a complete
+/// JSON container and the provider resends a new full JSON snapshot (starting with `{` or `[`),
+/// replace the previous snapshot; otherwise append the SSE fragment as usual.
 fn merge_tool_input_text(current: &str, incoming: &str) -> String {
     if current.is_empty() {
         return incoming.to_string();
@@ -1409,7 +1409,7 @@ mod tests {
 
     type ScriptFn = Box<dyn Fn(AgentModelRequest) -> Vec<AgentModelEvent> + Send + Sync>;
 
-    /// Model palsu berbasis skrip atau closure per-turn.
+    /// Scripted mock model backed by per-turn event lists or closures.
     struct ScriptedModel {
         steps: StdMutex<Vec<ScriptFn>>,
         requests: StdMutex<Vec<AgentModelRequest>>,
@@ -1713,12 +1713,12 @@ mod tests {
         assert_eq!(result.status, AgentRunStatus::Completed);
 
         let recorded = log.lock().unwrap().clone();
-        // Keduanya mulai sebelum `slow` selesai, dan `fast` selesai lebih dulu.
+        // Both start before `slow` finishes, and `fast` finishes first.
         let fast_finish_pos = recorded.iter().position(|x| x == "fast-finish").unwrap();
         let slow_finish_pos = recorded.iter().position(|x| x == "slow-finish").unwrap();
         assert!(fast_finish_pos < slow_finish_pos, "{recorded:?}");
 
-        // Namun urutan pesan `tool` di transcript tetap sesuai urutan panggilan assistant (`slow` lalu `fast`).
+        // Appended `tool` messages still preserve assistant call order (`slow` then `fast`).
         let tool_msgs: Vec<_> = result
             .messages
             .iter()
@@ -1853,7 +1853,7 @@ mod tests {
 
         let model = ScriptedModel::dynamic(vec![
             Box::new(|req| {
-                // Reminder disuntikkan sebelum turn pertama.
+                // Reminder is injected before the first turn.
                 let last = req.messages.last().unwrap();
                 assert!(last.text().contains("submit_result"));
                 vec![
@@ -1862,7 +1862,7 @@ mod tests {
                 ]
             }),
             Box::new(|req| {
-                // Model mencoba berhenti tanpa memanggil submit_result -> diingatkan lagi.
+                // Model tried to stop without calling submit_result -> reminded again.
                 let last = req.messages.last().unwrap();
                 assert!(last.text().contains("submit_result"));
                 vec![
@@ -2003,10 +2003,10 @@ mod tests {
             None,
             None,
         );
-        // Potongan array `[1,2]}` diawali `[` tetapi `current` belum JSON lengkap -> tetap disambung!
+        // Array fragment `[1,2]}` starts with `[`, but `current` is not yet complete JSON -> concatenate.
         a.push_tool_delta(Some(0), None, None, Some("[1,2]}".into()), None, None);
 
-        // Tool kedua menerima snapshot penuh lalu snapshot koreksi penuh.
+        // Second tool receives a full snapshot followed by a corrected full snapshot.
         a.push_tool_delta(
             None,
             Some("c2".into()),
@@ -2108,7 +2108,7 @@ mod tests {
 
         let events = log.lock().unwrap().clone();
         let pos = |label: &str| events.iter().position(|e| e == label).unwrap();
-        // `p1` dan `p2` selesai sebelum `seq` mulai; `seq` selesai sebelum `p3` mulai.
+        // `p1` and `p2` finish before `seq` starts; `seq` finishes before `p3` starts.
         assert!(pos("p2-end") < pos("p1-end"), "{events:?}");
         assert!(pos("p1-end") < pos("seq-start"), "{events:?}");
         assert!(pos("seq-end") < pos("p3-start"), "{events:?}");

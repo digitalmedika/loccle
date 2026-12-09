@@ -1,5 +1,5 @@
-//! Kontrak dan builder tool (padanan `AgentTool`, `createTool`, dan normalisasi
-//! schema/JSON di `@cline/shared`).
+//! Tool contracts and builders (equivalent to `AgentTool`, `createTool`, and
+//! schema/JSON normalization in `@cline/shared`).
 
 use std::fmt;
 use std::future::Future;
@@ -21,8 +21,8 @@ use crate::types::{
     ToolResultPolicy,
 };
 
-/// Kesalahan eksekusi tool yang dilaporkan kembali ke model sebagai `tool-result`
-/// dengan `isError: true` (tidak menghentikan run).
+/// Tool execution error reported back to the model as a `tool-result`
+/// with `isError: true` (does not fail the run).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{message}")]
 pub struct ToolError {
@@ -69,7 +69,7 @@ impl From<std::io::Error> for ToolError {
 
 pub type ToolUpdateEmitter = Arc<dyn Fn(Value) + Send + Sync>;
 
-/// Konteks runtime yang diteruskan ke `AgentTool::execute` (padanan `AgentToolContext` di cline).
+/// Runtime context passed to `AgentTool::execute` (equivalent to `AgentToolContext` in Cline).
 #[derive(Clone)]
 pub struct AgentToolContext {
     pub session_id: Option<String>,
@@ -78,7 +78,7 @@ pub struct AgentToolContext {
     pub run_id: String,
     pub iteration: u32,
     pub tool_call_id: String,
-    /// Sinyal pembatalan run (padanan `context.signal` di cline).
+    /// Run cancellation signal (equivalent to `context.signal` in Cline).
     pub cancellation_token: CancellationToken,
     pub metadata: Option<Map<String, Value>>,
     pub snapshot: AgentRuntimeStateSnapshot,
@@ -130,7 +130,7 @@ impl AgentToolContext {
         }
     }
 
-    /// Kirim progres eksekusi tool sebagai event `AgentEvent::ToolUpdated`.
+    /// Emit a tool progress update as an `AgentEvent::ToolUpdated` event.
     pub fn emit_update<T: Serialize>(&self, update: T) {
         if let Some(emitter) = &self.emit_update_fn
             && let Ok(val) = serde_json::to_value(update)
@@ -139,66 +139,66 @@ impl AgentToolContext {
         }
     }
 
-    /// Apakah run aktif sudah dibatalkan (`abort()`).
+    /// Whether the active run has been cancelled (`abort()`).
     pub fn is_cancelled(&self) -> bool {
         self.cancellation_token.is_cancelled()
     }
 
-    /// Future yang selesai ketika run aktif dibatalkan.
+    /// Future that resolves when the active run is cancelled.
     pub async fn cancelled(&self) {
         self.cancellation_token.cancelled().await;
     }
 }
 
-/// Kontrak tool yang dapat dieksekusi oleh `Agent` (padanan `AgentTool` di `@cline/shared`).
+/// Contract for a tool executable by `Agent` (equivalent to `AgentTool` in `@cline/shared`).
 ///
-/// Implementasikan trait ini secara langsung untuk tool dinamis berbasis `serde_json::Value`,
-/// atau gunakan [`create_tool`] untuk closure async bertipe kuat (`DeserializeOwned` -> `Serialize`).
+/// Implement this trait directly for dynamic `serde_json::Value`-based tools,
+/// or use [`create_tool`] for strongly typed async closures (`DeserializeOwned` -> `Serialize`).
 #[async_trait]
 pub trait AgentTool: Send + Sync {
-    /// Definisi schema dan lifecycle tool yang dikirim ke model.
+    /// Tool schema and lifecycle definition sent to the model.
     fn definition(&self) -> AgentToolDefinition;
 
-    /// Nama unik tool.
+    /// Unique tool name.
     fn name(&self) -> &str;
 
-    /// Nama tool delegasi yang pembatasan kebijakan/approval-nya ikut berlaku (Tahap 3).
+    /// Delegated tool names whose disable/approval policies also apply (Stage 3).
     fn policy_dependencies(&self) -> &[String] {
         &[]
     }
 
-    /// Konteks tambahan khusus model yang disuntikkan sebagai `<hook_context>` setelah
-    /// tool berhasil dijalankan (tidak disuntikkan bila tool gagal/di-skip).
+    /// Model-only context injected as `<hook_context>` after the tool succeeds
+    /// (omitted if the tool fails or is skipped).
     fn success_context(&self) -> Option<&str> {
         None
     }
 
-    /// Override mode eksekusi runtime (`Sequential` atau `Parallel`).
+    /// Override the runtime execution mode (`Sequential` or `Parallel`).
     fn execution_mode(&self) -> Option<ToolExecutionMode> {
         None
     }
 
-    /// Batas waktu eksekusi per panggilan tool. Bila terlampaui, panggilan menghasilkan error tool.
+    /// Execution timeout per tool call. Exceeding it produces a tool error.
     fn timeout(&self) -> Option<Duration> {
         None
     }
 
-    /// Penanda apakah tool aman di-retry oleh wrapper/host.
+    /// Indicates whether the tool is safe to retry by a wrapper/host.
     fn retryable(&self) -> bool {
         true
     }
 
-    /// Batas retry untuk wrapper/host.
+    /// Maximum retry count for wrappers/hosts.
     fn max_retries(&self) -> u32 {
         3
     }
 
-    /// Jalankan tool dengan argumen JSON yang sudah dinormalisasi terhadap `input_schema`.
+    /// Execute the tool with JSON arguments normalized against `input_schema`.
     async fn execute(&self, input: Value, context: AgentToolContext) -> Result<Value, ToolError>;
 }
 
 // =============================================================================
-// Typed FunctionTool & create_tool (padanan `createTool` di `@cline/shared`)
+// Typed FunctionTool & create_tool (equivalent to `createTool` in `@cline/shared`)
 // =============================================================================
 
 type BoxedToolHandler = Arc<
@@ -210,7 +210,7 @@ type BoxedToolHandler = Arc<
         + Sync,
 >;
 
-/// Implementasi `AgentTool` berbasis closure async bertipe kuat yang dibuat lewat [`create_tool`].
+/// Strongly typed async-closure implementation of `AgentTool`, created via [`create_tool`].
 #[derive(Clone)]
 pub struct FunctionTool {
     definition: AgentToolDefinition,
@@ -224,7 +224,7 @@ pub struct FunctionTool {
 }
 
 impl FunctionTool {
-    /// Tandai apakah keberhasilan panggilan tool ini langsung mengakhiri run.
+    /// Mark whether a successful call to this tool immediately finishes the run.
     pub fn completes_run(mut self, completes_run: bool) -> Self {
         self.definition.lifecycle = Some(AgentToolLifecycle { completes_run });
         self
@@ -254,13 +254,13 @@ impl FunctionTool {
         self
     }
 
-    /// Set batas waktu eksekusi panggilan tool ini.
+    /// Set the execution timeout for this tool.
     pub fn timeout(mut self, duration: Duration) -> Self {
         self.timeout = Some(duration);
         self
     }
 
-    /// Matikan batas waktu eksekusi pada tool ini.
+    /// Disable the execution timeout on this tool.
     pub fn without_timeout(mut self) -> Self {
         self.timeout = None;
         self
@@ -276,7 +276,7 @@ impl FunctionTool {
         self
     }
 
-    /// Bungkus menjadi `Arc<dyn AgentTool>` siap dimasukkan ke `AgentConfig::tools`.
+    /// Wrap as `Arc<dyn AgentTool>` ready for `AgentConfig::tools`.
     pub fn arced(self) -> Arc<dyn AgentTool> {
         Arc::new(self)
     }
@@ -327,14 +327,14 @@ impl From<FunctionTool> for Arc<dyn AgentTool> {
     }
 }
 
-/// Buat `FunctionTool` dengan input `I` (`DeserializeOwned`) dan output `O` (`Serialize`).
+/// Create a `FunctionTool` with typed input `I` (`DeserializeOwned`) and output `O` (`Serialize`).
 ///
-/// Sama seperti `createTool` di cline:
-/// - menghapus `$schema` di level atas dan menormalisasi `type: "object"` bila perlu
-///   (validasi ketat terhadap `oneOf`/`anyOf`/`allOf` juga dijalankan saat registrasi ke `Agent`),
-/// - otomatis men-deserialize argumen JSON ke `I` dan men-serialize output `O` ke JSON,
-/// - error deserialisasi maupun `Err(e)` dari closure diubah menjadi `ToolError` (yang
-///   dikembalikan ke model sebagai `tool-result` dengan `isError: true`).
+/// Mirrors `createTool` in Cline:
+/// - strips top-level `$schema` and normalizes `type: "object"` when needed
+///   (strict validation for `oneOf`/`anyOf`/`allOf` also runs upon registration with `Agent`),
+/// - automatically deserializes JSON arguments into `I` and serializes `O` back to JSON,
+/// - converts deserialization errors and `Err(e)` from the closure into `ToolError` (returned
+///   to the model as a `tool-result` with `isError: true`).
 pub fn create_tool<I, O, E, F, Fut>(
     name: impl Into<String>,
     description: impl Into<String>,
@@ -349,8 +349,8 @@ where
     Fut: Future<Output = Result<O, E>> + Send + 'static,
 {
     let name_str = name.into();
-    // Normalisasi ringan langsung diterapkan; bila schema union tidak valid, biarkan apa adanya
-    // agar `Agent::new` (atau `try_create_tool`) mengembalikan `AgentError::InvalidConfig`.
+    // Apply lightweight normalization immediately; if a union schema is invalid, leave it as-is
+    // so `Agent::new` (or `try_create_tool`) surfaces `AgentError::InvalidConfig`.
     let normalized_schema = normalize_tool_input_schema(&input_schema).unwrap_or(input_schema);
     let handler = Arc::new(handler);
     let tool_name_for_err = name_str.clone();
@@ -381,7 +381,7 @@ where
     }
 }
 
-/// Varian [`create_tool`] yang langsung memvalidasi `input_schema` saat pembuatan tool.
+/// Variant of [`create_tool`] that validates `input_schema` immediately upon creation.
 pub fn try_create_tool<I, O, E, F, Fut>(
     name: impl Into<String>,
     description: impl Into<String>,
@@ -400,13 +400,13 @@ where
 }
 
 // =============================================================================
-// Schema & input normalization (padanan `@cline/shared`)
+// Schema & input normalization (equivalent to `@cline/shared`)
 // =============================================================================
 
-/// Normalisasi dan validasi `inputSchema` tool (padanan `normalizeToolInputSchema` di cline):
-/// - hapus meta-key `$schema`
-/// - tambahkan `"type": "object"` bila ada `properties` / `required` / `additionalProperties`
-/// - pastikan `allOf` / `oneOf` / `anyOf` di level atas mendeskripsikan object
+/// Normalize and validate a tool `inputSchema` (equivalent to `normalizeToolInputSchema` in Cline):
+/// - strip the top-level `$schema` meta-key
+/// - add `"type": "object"` when `properties`, `required`, or `additionalProperties` is present
+/// - ensure top-level `allOf` / `oneOf` / `anyOf` describes an object
 pub fn normalize_tool_input_schema(input_schema: &Value) -> Result<Value, AgentError> {
     let Some(obj) = input_schema.as_object() else {
         return Err(AgentError::InvalidConfig(
@@ -467,9 +467,9 @@ pub fn normalize_tool_input_schema(input_schema: &Value) -> Result<Value, AgentE
     Ok(Value::Object(schema))
 }
 
-/// Normalisasi string yang berisi JSON object/array apabila `schema` pada field tersebut
-/// memang mengharapkan `object` atau `array` (padanan `normalizeJsonLikeStringsForSchema` di cline).
-/// String yang menurut schema memang bertipe `"string"` tidak disentuh.
+/// Normalize JSON-encoded strings into objects/arrays when the corresponding `schema`
+/// expects `object` or `array` (equivalent to `normalizeJsonLikeStringsForSchema` in Cline).
+/// Fields whose schema expects `"string"` are left untouched.
 pub fn normalize_json_like_strings_for_schema(input: &Value, schema: &Value) -> Value {
     let Some(schema_obj) = schema.as_object() else {
         return input.clone();

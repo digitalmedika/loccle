@@ -1,6 +1,6 @@
 //! # sontoloyo
 //!
-//! AI Agent SDK berbasis Rust yang mencontoh harness SDK cline.
+//! Rust-based AI Agent SDK modeled after the Cline SDK harness.
 //!
 //! ```no_run
 //! use serde::{Deserialize, Serialize};

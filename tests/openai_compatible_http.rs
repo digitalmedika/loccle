@@ -1,4 +1,4 @@
-//! Uji end-to-end: Agent → provider openai-compatible → server HTTP lokal (SSE palsu).
+//! End-to-end tests: Agent -> openai-compatible provider -> local mock HTTP SSE server.
 
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
@@ -9,8 +9,8 @@ use sontoloyo::{Agent, AgentConfig, AgentEvent, AgentRunStatus, ProviderErrorCla
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// Jalankan server yang melayani `responses.len()` request berurutan pada satu port,
-/// dan kembalikan `(base_url, daftar request mentah yang diterima)`.
+/// Start a local server that serves `responses.len()` sequential requests on one port,
+/// returning `(base_url, captured raw HTTP requests)`.
 async fn serve_sequence(
     responses: Vec<(&'static str, &'static str, String)>,
 ) -> (String, Arc<Mutex<Vec<String>>>) {
