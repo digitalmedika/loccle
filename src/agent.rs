@@ -210,10 +210,16 @@ impl ToolRegistry {
         self.entries.get(name).map(|(t, d)| (t, d))
     }
 
-    fn definitions(&self) -> Vec<AgentToolDefinition> {
+    fn definitions(&self, cwd: Option<&std::path::Path>) -> Vec<AgentToolDefinition> {
         self.order
             .iter()
-            .filter_map(|name| self.entries.get(name).map(|(_, d)| d.clone()))
+            .filter_map(|name| {
+                self.entries.get(name).map(|(tool, cached_def)| {
+                    let mut def = cached_def.clone();
+                    def.description = tool.description_for_cwd(cwd);
+                    def
+                })
+            })
             .collect()
     }
 
@@ -1217,7 +1223,7 @@ impl Agent {
         let mut request = AgentModelRequest {
             system_prompt: self.system_prompt.clone(),
             messages: self.state.messages.clone(),
-            tools: self.tools.definitions(),
+            tools: self.tools.definitions(self.cwd.as_deref()),
             options: self.model_options.clone(),
         };
 

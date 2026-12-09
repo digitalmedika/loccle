@@ -82,7 +82,10 @@ dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← 
 - [x] Host tool opt-in `run_commands`: batch shell non-interaktif di cwd, hasil per perintah, tanpa retry.
 - [x] Host tool tulis opt-in mengikuti Cline: pilih `apply_patch` untuk patch berbasis konteks
       (add/update/move/delete), atau `editor` untuk create/replace/insert. Keduanya tanpa retry.
-- [ ] Host tool lainnya: web fetch.
+- [x] Host tool opt-in `fetch_web_content` dan `skills`: pengambilan batch HTTP/HTTPS paralel
+      (konversi HTML-ke-teks, pretty-print JSON, batas ukuran/karakter, isolasi error per URL)
+      serta penemuan/eksekusi `SKILL.md` (workspace, global, managed plugin `managed.json`,
+      Agent Plugin `plugin.json` tervalidasi ketat, dan deskripsi `Available skills:` dinamis per turn).
 - [x] Simpan/muat transcript sesi lokal dan pulihkan ke `Agent` melalui `core`.
 - [x] Compaction per request mengacu pada `cline/sdk/packages/core/src/extensions/context`:
       strategi basic mempertahankan prompt dan merangkum aktivitas yang dibuang;

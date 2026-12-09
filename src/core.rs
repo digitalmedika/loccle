@@ -27,6 +27,18 @@
 //! Both accept workspace-relative paths and absolute paths under `cwd`.
 //! They reject symbolic links below the workspace root. Use tool approval for
 //! edits that require user review; `cwd` is not a security sandbox.
+//!
+//! Register `fetch_web_content_tool()` for batched HTTP/HTTPS retrieval with
+//! HTML-to-text conversion, JSON pretty-printing, and per-request failure isolation,
+//! and `skills_tool()` to discover and execute `SKILL.md` instructions dynamically:
+//! ```
+//! use sontoloyo::{AgentConfig, core::{fetch_web_content_tool, skills_tool}};
+//! let config = AgentConfig {
+//!     cwd: Some(std::env::current_dir().unwrap()),
+//!     tools: vec![fetch_web_content_tool().arced(), skills_tool().arced()],
+//!     ..Default::default()
+//! };
+//! ```
 
 use crate::{Agent, AgentMessage};
 use serde::{Deserialize, Serialize};
@@ -48,6 +60,16 @@ mod read_file;
 mod read_image;
 mod search;
 pub use search::search_codebase_tool;
+mod skills;
+pub use skills::{
+    AgentPluginSkillSource, AgentSkillMetadata, ConfiguredSkill, ParsedAgentSkill,
+    SKILLS_BASE_DESCRIPTION, SkillConfig, SkillsOptions, SkillsTool, discover_configured_skills,
+    format_skill_invocation, format_skill_root, parse_agent_skill_markdown,
+    parse_skill_config_from_markdown, resolve_skills_search_paths, skills_tool,
+    skills_tool_for_workspace, skills_tool_with_options, strip_skill_roots,
+};
+mod web_fetch;
+pub use web_fetch::{WebFetchOptions, fetch_web_content_tool, fetch_web_content_tool_with_options};
 mod session;
 #[cfg(test)]
 mod session_fixture_tests;

@@ -159,6 +159,12 @@ pub trait AgentTool: Send + Sync {
     /// Tool schema and lifecycle definition sent to the model.
     fn definition(&self) -> AgentToolDefinition;
 
+    /// Resolve the tool description for a model request, optionally scoped to `cwd`
+    /// (defaults to `self.definition().description`).
+    fn description_for_cwd(&self, _cwd: Option<&std::path::Path>) -> String {
+        self.definition().description
+    }
+
     /// Unique tool name.
     fn name(&self) -> &str;
 
