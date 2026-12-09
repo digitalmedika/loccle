@@ -1,0 +1,68 @@
+# Sontoloyo — Rencana Pengembangan
+
+Sontoloyo adalah AI Agent SDK berbasis Rust yang mencontoh harness SDK cline
+(`/Users/billymontolalu/Documents/project/cline/sdk`).
+
+## Pemetaan arsitektur cline → sontoloyo
+
+| cline (TypeScript)  | sontoloyo (Rust)       | Tanggung jawab                                                    |
+| ------------------- | ---------------------- | ----------------------------------------------------------------- |
+| `@cline/shared`     | `sontoloyo::types`     | Kontrak tipe: `AgentMessage`, part, usage, event, model contract  |
+| `@cline/llms`       | `sontoloyo::llms`      | Provider/gateway, pembuatan `AgentModel` dari `providerId`        |
+| `@cline/agents`     | `sontoloyo::agent`     | Loop agent stateless: iterasi, event, (nanti) tools & hooks       |
+| `@cline/core`       | `sontoloyo::core` (*)  | Stateful: session, storage, default tools, compaction             |
+
+(*) belum dibuat. Untuk sementara semua modul ada di satu crate; nanti bisa
+dipecah menjadi cargo workspace (`sontoloyo-shared`, `-llms`, `-agents`, `-core`)
+dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← core`).
+
+## Tahapan
+
+### Tahap 1 — Agent sederhana, OpenAI-compatible ✅ selesai
+- [x] Tipe dasar (`types`): `AgentMessage`, `AgentMessagePart`, `AgentUsage`,
+      `AgentModelEvent`, `AgentModelRequest`, `AgentModel` trait,
+      `AgentRunResult`, `AgentEvent`.
+- [x] Provider `openai-compatible` (+ alias `openai`): Chat Completions streaming
+      via SSE, parsing text / reasoning (`reasoning_content`/`reasoning`) /
+      tool-call delta / usage / finish reason.
+- [x] Gateway `llms::create_model(ProviderConfig)` (mirip `createGateway(...).createAgentModel`).
+- [x] `Agent::new(AgentConfig { provider_id, model_id, api_key, base_url, .. })`
+      dan bentuk lanjutan `AgentConfig { model: Some(Arc<dyn AgentModel>), .. }`.
+- [x] `agent.run(input)`, `agent.continue_run()`, `agent.subscribe(listener)`,
+      `agent.abort_handle()`, `agent.snapshot()`, `agent.restore(messages)`.
+- [x] Event: run-started, message-added, turn-started, assistant-text-delta,
+      assistant-reasoning-delta, assistant-message, usage-updated, turn-finished,
+      run-finished, run-failed.
+- [x] Contoh `examples/simple.rs` dan unit test (mock model + parser SSE).
+
+### Tahap 2 — Tools
+- `AgentTool` trait (`name`, `description`, `input_schema`, `execute(input, ctx)`).
+- Loop tool: eksekusi tool call, pesan `tool` berisi `tool-result`, lanjut iterasi.
+- `max_iterations`, eksekusi `sequential`/`parallel`, `timeout`, error tool.
+- Event `tool-started`, `tool-updated`, `tool-finished`, `tool-call-delta`.
+- `lifecycle.completes_run` + `completion_policy`.
+
+### Tahap 3 — Hooks & Plugins
+- `AgentRuntimeHooks`: `before_run`, `after_run`, `before_model`, `after_model`,
+  `before_tool`, `after_tool`, `on_event` (stop/skip/override input).
+- `AgentRuntimePlugin::setup` → kontribusi tools + hooks.
+- `prepare_turn` (proyeksi request tanpa mengubah transcript).
+- Tool policy & approval (`tool_policies`, `request_tool_approval`).
+
+### Tahap 4 — Ketahanan (robustness)
+- Retry error provider yang transient (backoff, abortable delay).
+- Klasifikasi error: `context_window_exceeded`, `auth`, `unknown`.
+- Recovery `max-tokens` dan overflow context window.
+- Steering: `consume_pending_user_message`, `notify_pending_user_message`.
+
+### Tahap 5 — Provider tambahan (`llms`)
+- Provider native: Anthropic, Gemini, OpenAI Responses, OpenRouter, Ollama.
+- Katalog model (`ModelInfo`: context window, harga, kapabilitas) & perhitungan biaya.
+
+### Tahap 6 — Core (stateful)
+- Default host tools: baca/tulis file, shell, search, web fetch.
+- Session & persistence transcript, compaction konteks.
+- Sub-agent / spawn, MCP.
+
+### Tahap 7 — Packaging
+- Pecah menjadi cargo workspace, dokumentasi API (rustdoc), CLI contoh.

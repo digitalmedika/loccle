@@ -1,0 +1,1 @@
+Proyek ini adalah AI Agent SDK berbasis Rust yang mencontoh harness dari proyek open source cline yang ada di directory /Users/billymontolalu/Documents/project/cline.

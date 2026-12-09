@@ -1,0 +1,69 @@
+//! Lapisan provider/model (padanan `@cline/llms`).
+//!
+//! `create_model` berperan seperti `createGateway({ providerConfigs }).createAgentModel(...)`
+//! di cline: mengubah `providerId` + kredensial menjadi `Arc<dyn AgentModel>`.
+
+pub mod openai_compatible;
+pub mod sse;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::error::AgentError;
+use crate::types::AgentModel;
+
+pub use openai_compatible::OpenAICompatibleModel;
+
+pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// Konfigurasi satu provider.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderConfig {
+    pub provider_id: String,
+    pub model_id: String,
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+    pub headers: HashMap<String, String>,
+}
+
+/// Provider yang saat ini didukung.
+pub const SUPPORTED_PROVIDERS: &[&str] = &["openai-compatible", "openai"];
+
+/// Bangun `AgentModel` dari konfigurasi provider.
+pub fn create_model(config: ProviderConfig) -> Result<Arc<dyn AgentModel>, AgentError> {
+    let model_id = config.model_id.trim().to_string();
+    if model_id.is_empty() {
+        return Err(AgentError::InvalidConfig("modelId wajib diisi".into()));
+    }
+    match config.provider_id.trim() {
+        "openai-compatible" => {
+            let base_url = config
+                .base_url
+                .filter(|u| !u.trim().is_empty())
+                .ok_or_else(|| {
+                    AgentError::InvalidConfig(
+                        "baseUrl wajib diisi untuk provider openai-compatible".into(),
+                    )
+                })?;
+            Ok(Arc::new(OpenAICompatibleModel::new(
+                base_url,
+                model_id,
+                config.api_key,
+                config.headers,
+            )?))
+        }
+        "openai" => {
+            let base_url = config
+                .base_url
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or_else(|| OPENAI_DEFAULT_BASE_URL.to_string());
+            Ok(Arc::new(OpenAICompatibleModel::new(
+                base_url,
+                model_id,
+                config.api_key,
+                config.headers,
+            )?))
+        }
+        other => Err(AgentError::UnknownProvider(other.to_string())),
+    }
+}
