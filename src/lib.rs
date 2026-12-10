@@ -59,6 +59,10 @@ pub mod llms;
 pub mod tool;
 pub mod types;
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
+
 pub use agent::{
     AbortHandle, Agent, AgentConfig, AgentEventListener, AgentRuntime,
     CONTENT_FILTER_EMPTY_TURN_MESSAGE, CONTEXT_WINDOW_OVERFLOW_NO_RECOVERY_MESSAGE,

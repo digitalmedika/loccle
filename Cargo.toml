@@ -2,12 +2,15 @@
 name = "loccle"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 description = "Rust-based AI agent SDK modeled after the Cline SDK harness"
+documentation = "https://docs.rs/loccle"
+readme = "README.md"
 license = "MIT"
 repository = "https://github.com/digitalmedika/loccle"
-keywords = ["agent", "ai", "llm", "sdk", "cline"]
-categories = ["development-tools", "api-bindings"]
-exclude = [".env", "target/*"]
+keywords = ["agent", "ai", "llm", "sdk", "openai"]
+categories = ["development-tools", "api-bindings", "asynchronous"]
+exclude = [".env", ".env.example", "target/*", "PLAN.md", "AGENTS.md"]
 
 [dependencies]
 base64 = "0.23.1"

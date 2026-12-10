@@ -79,10 +79,10 @@
 //! assert_eq!(hits[0].snippet, "[read_files] src/lib.rs");
 //! ```
 
-//! Sessions also carry a [`core::SessionManifest`]: the durable runtime record
+//! Sessions also carry a [`SessionManifest`]: the durable runtime record
 //! with the owning PID, status, and turn checkpoints, mirroring Cline's
 //! `session-manifest.ts`. Sessions left running by a dead process are
-//! reconciled to `failed` on resume, and [`core::checkpoint_hooks`] snapshots
+//! reconciled to `failed` on resume, and [`checkpoint_hooks`] snapshots
 //! the workspace once per user turn:
 //! ```
 //! use loccle::core::{CheckpointOptions, SessionManifestStore, checkpoint_hooks};
