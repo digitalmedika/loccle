@@ -14,7 +14,7 @@ use std::io::Write;
 
 use serde::Deserialize;
 use serde_json::{Map, json};
-use sontoloyo::{
+use loccle::{
     Agent, AgentBeforeModelResult, AgentConfig, AgentEvent, AgentRunStatus, AgentRuntimeHooks,
     AgentRuntimePluginSetup, ToolApprovalResult, ToolPolicy, approval_handler, create_plugin,
     create_tool, prepare_turn_handler,

@@ -1,19 +1,19 @@
-# Sontoloyo — Rencana Pengembangan
+# Loccle — Rencana Pengembangan
 
-Sontoloyo adalah AI Agent SDK berbasis Rust yang mencontoh harness SDK cline
+Loccle adalah AI Agent SDK berbasis Rust yang mencontoh harness SDK cline
 (`/Users/billymontolalu/Documents/project/cline/sdk`).
 
-## Pemetaan arsitektur cline → sontoloyo
+## Pemetaan arsitektur cline → loccle
 
-| cline (TypeScript)  | sontoloyo (Rust)       | Tanggung jawab                                                    |
+| cline (TypeScript)  | loccle (Rust)       | Tanggung jawab                                                    |
 | ------------------- | ---------------------- | ----------------------------------------------------------------- |
-| `@cline/shared`     | `sontoloyo::types`     | Kontrak tipe: `AgentMessage`, part, usage, event, model contract  |
-| `@cline/llms`       | `sontoloyo::llms`      | Provider/gateway, pembuatan `AgentModel` dari `providerId`        |
-| `@cline/agents`     | `sontoloyo::agent`     | Loop agent stateless: iterasi, event, (nanti) tools & hooks       |
-| `@cline/core`       | `sontoloyo::core` (*)  | Stateful: session, storage, default tools, compaction             |
+| `@cline/shared`     | `loccle::types`     | Kontrak tipe: `AgentMessage`, part, usage, event, model contract  |
+| `@cline/llms`       | `loccle::llms`      | Provider/gateway, pembuatan `AgentModel` dari `providerId`        |
+| `@cline/agents`     | `loccle::agent`     | Loop agent stateless: iterasi, event, (nanti) tools & hooks       |
+| `@cline/core`       | `loccle::core` (*)  | Stateful: session, storage, default tools, compaction             |
 
 (*) sedang dikembangkan. Untuk sementara semua modul ada di satu crate; nanti bisa
-dipecah menjadi cargo workspace (`sontoloyo-shared`, `-llms`, `-agents`, `-core`)
+dipecah menjadi cargo workspace (`loccle-shared`, `-llms`, `-agents`, `-core`)
 dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← core`).
 
 ## Tahapan
@@ -95,7 +95,7 @@ Sebelumnya hanya ada `Agent::messages`/`restore`, simpan–muat transcript manua
 - [x] Checkpoint per turn: `checkpoint_hooks` mengambil snapshot workspace sekali per giliran user
       sebelum request model pertama (gerbang `iteration == 1`, agen root, `count_user_runs` sadar-span),
       snapshot stash-shaped berbentuk commit 2/3 parent di bawah ref privat
-      `refs/sontoloyo/checkpoints/{session}/{run}` dengan fallback HEAD; riwayat tersimpan di
+      `refs/loccle/checkpoints/{session}/{run}` dengan fallback HEAD; riwayat tersimpan di
       `metadata.checkpoint` manifest. Pemulihan lewat `ManagedSession::restore_checkpoint` memangkas
       transkrip ke giliran tersebut, memulihkan workspace, dan menolak restore bila `HEAD` sudah bergerak.
 - [x] Pemulihan setelah crash saat run aktif: `SessionManifest` menyimpan `pid`, `status`, `status_lock`

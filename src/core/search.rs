@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn reports_context_and_ignores_build_outputs() {
-        let root = std::env::temp_dir().join(format!("sontoloyo-search-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("loccle-search-{}", std::process::id()));
         fs::create_dir_all(root.join("target")).unwrap();
         fs::write(root.join("target/generated.rs"), "needle").unwrap();
         fs::write(root.join("main.rs"), "before\nα Needle\nafter").unwrap();

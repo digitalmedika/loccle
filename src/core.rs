@@ -3,7 +3,7 @@
 //! Register the local reader explicitly. For a vision-capable model, enable
 //! image input through tool-context metadata (off by default):
 //! ```
-//! use sontoloyo::{AgentConfig, core::read_files_tool};
+//! use loccle::{AgentConfig, core::read_files_tool};
 //! let config = AgentConfig {
 //!     cwd: Some(std::env::current_dir().unwrap()),
 //!     tools: vec![read_files_tool().arced()],
@@ -21,7 +21,7 @@
 //! for exact replacements and line insertions, or `apply_patch_tool()` for
 //! contextual multi-file changes. Neither is registered by default.
 //! ```
-//! use sontoloyo::{AgentConfig, core::editor_tool};
+//! use loccle::{AgentConfig, core::editor_tool};
 //! let config = AgentConfig { tools: vec![editor_tool().arced()], ..Default::default() };
 //! ```
 //! Both accept workspace-relative paths and absolute paths under `cwd`.
@@ -34,7 +34,7 @@
 //! and `ask_question_tool(...)` to prompt the user with a clarifying question and
 //! 2–5 selectable options without timing out:
 //! ```
-//! use sontoloyo::{
+//! use loccle::{
 //!     AgentConfig,
 //!     core::{ask_question_tool, fetch_web_content_tool, skills_tool},
 //! };
@@ -55,7 +55,7 @@
 //! [`crate::CompletionPolicy::require_tool()`] so the run only finishes after an explicit
 //! `submit_and_exit` call:
 //! ```
-//! use sontoloyo::{AgentConfig, CompletionPolicy, core::submit_and_exit_tool};
+//! use loccle::{AgentConfig, CompletionPolicy, core::submit_and_exit_tool};
 //! let config = AgentConfig {
 //!     tools: vec![submit_and_exit_tool().arced()],
 //!     completion_policy: Some(CompletionPolicy::require_tool()),
@@ -66,7 +66,7 @@
 //! Sessions, persistence, and local history follow Cline's `ClineCore`
 //! (`readMessages`, `readLiveMessages`, `listHistory`, session search):
 //! ```
-//! use sontoloyo::{
+//! use loccle::{
 //!     AgentMessage,
 //!     core::{SessionSearchInput, SessionStore},
 //! };
@@ -85,7 +85,7 @@
 //! reconciled to `failed` on resume, and [`core::checkpoint_hooks`] snapshots
 //! the workspace once per user turn:
 //! ```
-//! use sontoloyo::core::{CheckpointOptions, SessionManifestStore, checkpoint_hooks};
+//! use loccle::core::{CheckpointOptions, SessionManifestStore, checkpoint_hooks};
 //! let dir = tempfile::tempdir().unwrap();
 //! let hooks = checkpoint_hooks(CheckpointOptions::new(
 //!     std::env::current_dir().unwrap(),
@@ -178,7 +178,7 @@ pub use session::persisted_compaction;
 /// turn may still exceed the provider limit. The stored transcript is untouched.
 ///
 /// ```
-/// use sontoloyo::{AgentConfig, core::sliding_window_compaction};
+/// use loccle::{AgentConfig, core::sliding_window_compaction};
 /// let config = AgentConfig {
 ///     prepare_turn: Some(sliding_window_compaction(8)),
 ///     ..Default::default()

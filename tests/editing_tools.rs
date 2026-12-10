@@ -2,7 +2,7 @@
 //! through the normal tool-call loop without a provider or real user files.
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
-use sontoloyo::{
+use loccle::{
     Agent, AgentConfig, AgentMessagePart, AgentModel, AgentModelEvent, AgentModelFinishReason,
     AgentModelRequest, AgentRunStatus,
     core::{apply_patch_tool, editor_tool},

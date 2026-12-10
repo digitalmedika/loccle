@@ -3,7 +3,7 @@
 
 use futures::{StreamExt, stream};
 use serde_json::json;
-use sontoloyo::{
+use loccle::{
     Agent, AgentConfig, AgentMessagePart, AgentModel, AgentModelEvent, AgentModelFinishReason,
     AgentModelRequest, AgentRunStatus, core::run_commands_tool,
 };

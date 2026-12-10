@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
-use sontoloyo::{
+use loccle::{
     Agent, AgentAfterToolResult, AgentConfig, AgentMessage, AgentMessagePart, AgentModel,
     AgentModelEvent, AgentModelFinishReason, AgentModelRequest, AgentRunStatus, AgentRuntimeHooks,
     core::{

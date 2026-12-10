@@ -110,7 +110,7 @@ impl Entry {
 /// or isolate the host before exposing this tool to untrusted input.
 ///
 /// ```
-/// use sontoloyo::{AgentConfig, core::run_commands_tool};
+/// use loccle::{AgentConfig, core::run_commands_tool};
 /// let config = AgentConfig {tools: vec![run_commands_tool().arced()], ..Default::default()};
 /// ```
 pub fn run_commands_tool() -> FunctionTool {

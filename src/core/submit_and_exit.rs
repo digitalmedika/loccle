@@ -97,7 +97,7 @@ fn validate_submit_input(input: &SubmitInput) -> Result<(), ToolError> {
 /// [`super::ask_question_tool`] on non-interactive runs (matching Cline's `createDefaultTools`).
 ///
 /// ```
-/// use sontoloyo::{AgentConfig, CompletionPolicy, core::submit_and_exit_tool};
+/// use loccle::{AgentConfig, CompletionPolicy, core::submit_and_exit_tool};
 ///
 /// let config = AgentConfig {
 ///     tools: vec![submit_and_exit_tool().arced()],

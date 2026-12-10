@@ -5,7 +5,7 @@
 //! Snapshots are stash-shaped commits so `git stash apply` can restore them:
 //! `^1` is the base commit, `^2` the index commit, and an optional `^3` the
 //! untracked-files commit. They are kept reachable through
-//! `refs/sontoloyo/checkpoints/{session}/{run}` so the user's own
+//! `refs/loccle/checkpoints/{session}/{run}` so the user's own
 //! `git stash list` stays clean.
 use super::checkpoint::CheckpointKind;
 use std::{
@@ -17,7 +17,7 @@ use std::{
 };
 
 /// Cline's `refs/cline/checkpoints` namespace, renamed for this SDK.
-pub const CHECKPOINT_REF_PREFIX: &str = "refs/sontoloyo/checkpoints";
+pub const CHECKPOINT_REF_PREFIX: &str = "refs/loccle/checkpoints";
 
 /// Cline pins these for every command that touches the scratch index:
 /// `core.ignorestat=true` would mark added entries assume-unchanged (so a
@@ -28,10 +28,10 @@ const SCRATCH_INDEX_CONFIG: [&str; 4] =
     ["-c", "core.ignorestat=false", "-c", "core.splitIndex=false"];
 
 /// Message of the commit that records untracked files as third parent.
-const UNTRACKED_COMMIT_MESSAGE: &str = "untracked files on sontoloyo checkpoint";
+const UNTRACKED_COMMIT_MESSAGE: &str = "untracked files on loccle checkpoint";
 
 /// Message of the synthesized index parent commit (clean-worktree snapshot).
-const INDEX_COMMIT_MESSAGE: &str = "index on sontoloyo checkpoint";
+const INDEX_COMMIT_MESSAGE: &str = "index on loccle checkpoint";
 
 /// Result of one `git` invocation.
 struct GitOutput {
@@ -168,7 +168,7 @@ pub fn scratch_dir(cwd: &Path, session_id: &str) -> PathBuf {
     cwd.hash(&mut hasher);
     session_id.hash(&mut hasher);
     std::env::temp_dir()
-        .join("sontoloyo-checkpoints")
+        .join("loccle-checkpoints")
         .join(format!("{:016x}", hasher.finish()))
 }
 
@@ -414,7 +414,7 @@ pub fn create_worktree_stash_commit(
     Ok(Some(snapshot_sha))
 }
 
-/// `git update-ref refs/sontoloyo/checkpoints/{session}/{run} <commit>`.
+/// `git update-ref refs/loccle/checkpoints/{session}/{run} <commit>`.
 pub fn store_checkpoint_ref(
     cwd: &Path,
     session_id: &str,
@@ -579,7 +579,7 @@ pub fn apply_checkpoint_to_worktree(
         &[
             "update-ref",
             "-m",
-            "sontoloyo: checkpoint restore",
+            "loccle: checkpoint restore",
             "HEAD",
             &restore_base_sha,
             &current_head,
@@ -668,7 +668,7 @@ mod tests {
         assert_eq!(head_commit(cwd).expect("head probe"), None);
         let scratch = scratch_dir(cwd, "session-non-repo");
         assert_eq!(
-            create_worktree_stash_commit(cwd, &scratch, "sontoloyo checkpoint")
+            create_worktree_stash_commit(cwd, &scratch, "loccle checkpoint")
                 .expect("snapshot in a non-repo is a no-op"),
             None
         );
@@ -686,7 +686,7 @@ mod tests {
         // Clean tracked worktree, no untracked files: nothing to snapshot, so
         // the caller falls back to HEAD.
         assert_eq!(
-            create_worktree_stash_commit(cwd, &scratch, "sontoloyo checkpoint").expect("clean"),
+            create_worktree_stash_commit(cwd, &scratch, "loccle checkpoint").expect("clean"),
             None
         );
         let _ = fs::remove_dir_all(&scratch);
@@ -700,7 +700,7 @@ mod tests {
         fs::write(cwd.join("fresh.txt"), "untracked\n").expect("write untracked file");
 
         let scratch = scratch_dir(cwd, "session-untracked");
-        let snapshot = create_worktree_stash_commit(cwd, &scratch, "sontoloyo checkpoint")
+        let snapshot = create_worktree_stash_commit(cwd, &scratch, "loccle checkpoint")
             .expect("snapshot")
             .expect("dirty worktree has a snapshot");
         // Stash shape: base, index, and the untracked parent.
@@ -726,7 +726,7 @@ mod tests {
         fs::write(cwd.join("tracked.txt"), "one modified\n").expect("modify tracked file");
 
         let scratch = scratch_dir(cwd, "session-tracked");
-        let snapshot = create_worktree_stash_commit(cwd, &scratch, "sontoloyo checkpoint")
+        let snapshot = create_worktree_stash_commit(cwd, &scratch, "loccle checkpoint")
             .expect("snapshot")
             .expect("tracked change has a snapshot");
         // Plain two-parent stash: nothing to recover for untracked files.
@@ -842,7 +842,7 @@ mod tests {
         fs::write(cwd.join("fresh.txt"), "checkpoint untracked\n").expect("write untracked");
 
         let scratch = scratch_dir(cwd, "session-restore");
-        let snapshot = create_worktree_stash_commit(cwd, &scratch, "sontoloyo checkpoint")
+        let snapshot = create_worktree_stash_commit(cwd, &scratch, "loccle checkpoint")
             .expect("snapshot")
             .expect("dirty worktree has a snapshot");
 
@@ -877,7 +877,7 @@ mod tests {
         fs::write(cwd.join("fresh.txt"), "checkpoint untracked\n").expect("write untracked");
 
         let scratch = scratch_dir(cwd, "session-moved");
-        let snapshot = create_worktree_stash_commit(cwd, &scratch, "sontoloyo checkpoint")
+        let snapshot = create_worktree_stash_commit(cwd, &scratch, "loccle checkpoint")
             .expect("snapshot")
             .expect("dirty worktree has a snapshot");
 

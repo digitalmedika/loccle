@@ -1,7 +1,13 @@
 [package]
-name = "sontoloyo"
+name = "loccle"
 version = "0.1.0"
 edition = "2024"
+description = "Rust-based AI agent SDK modeled after the Cline SDK harness"
+license = "MIT"
+repository = "https://github.com/digitalmedika/loccle"
+keywords = ["agent", "ai", "llm", "sdk", "cline"]
+categories = ["development-tools", "api-bindings"]
+exclude = [".env", "target/*"]
 
 [dependencies]
 base64 = "0.23.1"

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use serde_json::json;
-use sontoloyo::{
+use loccle::{
     Agent, AgentConfig, AgentEvent, AgentMessage, AgentPrepareTurnResult, AgentRunStatus,
     create_tool, pending_user_message_handler, prepare_turn_handler,
 };

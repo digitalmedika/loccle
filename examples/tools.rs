@@ -11,7 +11,7 @@ use std::io::Write;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sontoloyo::{Agent, AgentConfig, AgentEvent, AgentRunStatus, ToolExecutionMode, create_tool};
+use loccle::{Agent, AgentConfig, AgentEvent, AgentRunStatus, ToolExecutionMode, create_tool};
 
 #[derive(Debug, Deserialize)]
 struct WeatherInput {

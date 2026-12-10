@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
-use sontoloyo::{
+use loccle::{
     Agent, AgentConfig, AgentMessagePart, AgentModel, AgentModelEvent, AgentModelFinishReason,
     AgentModelRequest, AgentRunStatus,
     core::{
@@ -71,7 +71,7 @@ async fn spawn_local_web_server() -> (String, Arc<Mutex<Vec<String>>>) {
                             "<html><head><style>.x{display:none}</style>",
                             "<script>console.log('ignored')</script></head>",
                             "<body><!-- secret --><h1>Docs &amp; Guide</h1>",
-                            "<p>Welcome&nbsp;to <b>Sontoloyo</b> &#33;</p></body></html>"
+                            "<p>Welcome&nbsp;to <b>Loccle</b> &#33;</p></body></html>"
                         );
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -200,7 +200,7 @@ async fn fetch_web_content_batches_html_json_redirects_truncation_and_isolates_f
         timeout: Duration::from_millis(120),
         max_response_bytes: 256,
         max_output_chars: 120,
-        user_agent: "SontoloyoTestBot/1.0".into(),
+        user_agent: "LoccleTestBot/1.0".into(),
         headers: HashMap::new(),
         follow_redirects: true,
         max_redirects: 5,
@@ -251,7 +251,7 @@ async fn fetch_web_content_batches_html_json_redirects_truncation_and_isolates_f
     let html_res = items[0]["result"].as_str().unwrap();
     assert!(html_res.contains("Content-Type: text/html; charset=utf-8"));
     assert!(html_res.contains("Docs & Guide"));
-    assert!(html_res.contains("Welcome to Sontoloyo !"));
+    assert!(html_res.contains("Welcome to Loccle !"));
     assert!(!html_res.contains("console.log"));
     assert!(!html_res.contains("display:none"));
     assert!(!html_res.contains("secret"));
@@ -310,7 +310,7 @@ async fn fetch_web_content_batches_html_json_redirects_truncation_and_isolates_f
             .lock()
             .unwrap()
             .iter()
-            .any(|ua| ua == "SontoloyoTestBot/1.0")
+            .any(|ua| ua == "LoccleTestBot/1.0")
     );
 }
 

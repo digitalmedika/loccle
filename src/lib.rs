@@ -1,11 +1,11 @@
-//! # sontoloyo
+//! # loccle
 //!
 //! Rust-based AI Agent SDK modeled after the Cline SDK harness.
 //!
 //! ```no_run
 //! use serde::{Deserialize, Serialize};
 //! use serde_json::json;
-//! use sontoloyo::{Agent, AgentConfig, create_tool};
+//! use loccle::{Agent, AgentConfig, create_tool};
 //! use std::convert::Infallible;
 //!
 //! #[derive(Deserialize)]

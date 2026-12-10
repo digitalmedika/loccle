@@ -24,7 +24,7 @@ struct Sidecar {
 // IDs must still match. Domain-separate this hash from Cline's TS message codec.
 fn fingerprint(source: &[AgentMessage]) -> String {
     let mut digest = Context::new(&SHA256);
-    digest.update(b"sontoloyo-compaction-source-v1\n");
+    digest.update(b"loccle-compaction-source-v1\n");
     for m in source {
         let durable = (&m.role, &m.content, &m.metadata, &m.model_info, &m.metrics);
         digest.update(&serde_json::to_vec(&durable).expect("serializable message fields"));
@@ -77,7 +77,7 @@ fn read(path: &Path) -> io::Result<Option<Sidecar>> {
 /// configure the same path. A changed source prefix invalidates the projection.
 /// Sidecar I/O failures emit a status notice, not a run failure.
 /// ```
-/// use sontoloyo::{AgentConfig, core::{auto_basic_compaction, persisted_compaction}};
+/// use loccle::{AgentConfig, core::{auto_basic_compaction, persisted_compaction}};
 /// let config = AgentConfig {
 ///     prepare_turn: Some(persisted_compaction("session.compaction.json".into(), auto_basic_compaction(Some(128_000)))),
 ///     ..Default::default()

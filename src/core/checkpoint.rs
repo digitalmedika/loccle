@@ -413,7 +413,7 @@ fn builtin_checkpoint(cwd: &Path, session_id: &str, run_count: usize) -> Option<
     if !checkpoint_git::is_git_repository(cwd) {
         return None;
     }
-    let message = format!("sontoloyo checkpoint {session_id} run={run_count}");
+    let message = format!("loccle checkpoint {session_id} run={run_count}");
     match checkpoint_git::create_worktree_stash_commit(
         cwd,
         &checkpoint_git::scratch_dir(cwd, session_id),

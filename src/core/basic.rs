@@ -27,7 +27,7 @@ pub(super) fn estimate(m: &AgentMessage) -> usize {
 /// callers reserve room for system prompt, tool schemas and model output separately.
 /// Typed prompts are mandatory, so the target is best effort. Does not edit the session.
 /// ```
-/// use sontoloyo::{AgentConfig, core::basic_compaction};
+/// use loccle::{AgentConfig, core::basic_compaction};
 /// let config = AgentConfig { prepare_turn: Some(basic_compaction(24_000, 16_000)), ..Default::default() };
 /// ```
 pub fn basic_compaction(trigger_tokens: usize, target_tokens: usize) -> PrepareTurnHandler {
@@ -49,7 +49,7 @@ pub fn basic_compaction(trigger_tokens: usize, target_tokens: usize) -> PrepareT
 /// **maximum input tokens**, not its combined input/output context window.
 /// Unknown models skip auto compaction; confirmed overflow can still recover.
 /// ```
-/// use sontoloyo::{AgentConfig, core::auto_basic_compaction};
+/// use loccle::{AgentConfig, core::auto_basic_compaction};
 /// let config = AgentConfig { prepare_turn: Some(auto_basic_compaction(Some(128_000))), ..Default::default() };
 /// ```
 pub fn auto_basic_compaction(max_input_tokens: Option<usize>) -> PrepareTurnHandler {

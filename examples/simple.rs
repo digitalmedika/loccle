@@ -9,7 +9,7 @@
 
 use std::io::Write;
 
-use sontoloyo::{Agent, AgentConfig, AgentEvent, AgentRunStatus};
+use loccle::{Agent, AgentConfig, AgentEvent, AgentRunStatus};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

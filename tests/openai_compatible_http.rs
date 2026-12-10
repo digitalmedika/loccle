@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sontoloyo::{
+use loccle::{
     Agent, AgentConfig, AgentEvent, AgentMessage, AgentPrepareTurnResult, AgentRunStatus,
     AgentRuntimeHooks, ProviderErrorClass, create_tool, prepare_turn_handler,
 };
@@ -363,7 +363,7 @@ async fn read_files_sends_text_and_a_separate_user_image_over_http() {
 
     // A single-pixel GIF; check the exact bytes on the wire.
     const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
-    let dir = std::env::temp_dir().join(format!("sontoloyo-http-read-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("loccle-http-read-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("notes.txt"), "first\nselected\nlast\n").unwrap();
     fs::write(dir.join("pixel.gif"), STANDARD.decode(GIF).unwrap()).unwrap();
@@ -399,7 +399,7 @@ async fn read_files_sends_text_and_a_separate_user_image_over_http() {
         api_key: Some("sk-test".into()),
         base_url: Some(base_url),
         cwd: Some(dir.clone()),
-        tools: vec![sontoloyo::core::read_files_tool().arced()],
+        tools: vec![loccle::core::read_files_tool().arced()],
         tool_context_metadata: Some(
             [("modelSupportsImages".into(), json!(true))]
                 .into_iter()

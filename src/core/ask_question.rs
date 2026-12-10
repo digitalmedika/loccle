@@ -184,7 +184,7 @@ fn validate_ask_question_input(input: &AskQuestionInput) -> Result<(), ToolError
 /// - rejects empty/dismissed answers with [`ASK_QUESTION_EMPTY_ANSWER_ERROR`].
 ///
 /// ```
-/// use sontoloyo::{AgentConfig, core::ask_question_tool};
+/// use loccle::{AgentConfig, core::ask_question_tool};
 ///
 /// let ask = ask_question_tool(|_question, options, _ctx| async move {
 ///     options[0].clone()

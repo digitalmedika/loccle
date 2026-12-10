@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn checks_size_then_capability_and_encodes_exact_bytes() {
-        let path = std::env::temp_dir().join(format!("sontoloyo-image-{}.png", std::process::id()));
+        let path = std::env::temp_dir().join(format!("loccle-image-{}.png", std::process::id()));
         std::fs::write(&path, [0xff, 0]).unwrap();
         let run =
             |max, supports| read_image(File::open(&path).unwrap(), "image/png", max, supports);
