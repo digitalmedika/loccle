@@ -76,6 +76,25 @@ dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← 
 - Katalog model (`ModelInfo`: context window, harga, kapabilitas) & perhitungan biaya.
 
 ### Tahap 6 — Core (stateful) — sedang dikerjakan
+
+**Prioritas: sesi, persistensi, dan riwayat pesan lokal.** Acuan: `ClineCore.ts`
+(`get`, `listHistory`, `readMessages`, `readLiveMessages`) dan `session/services/persistence-service.ts`.
+Sebelumnya hanya ada `Agent::messages`/`restore`, simpan–muat transcript manual dan sidecar compaction.
+- [x] Store sesi berdasarkan ID: buat, lihat daftar, baca, simpan dan hapus tanpa mengelola path sendiri
+      (`SessionStore`, tulis atomik + fsync direktori, validasi ID menolak path traversal).
+- [x] Sesi terkelola: buat/resume dengan konfigurasi runtime baru; simpan riwayat kanonik otomatis
+      (`ManagedSession`, termasuk `SessionSaveError` yang mempertahankan hasil run asli).
+- [x] Message history lokal: baca transcript tersimpan (`read_messages`, `read_message_page`),
+      daftar/pencarian (`list_history`, `search_messages` dengan peringkat BM25 ala FTS5 `bm25()`,
+      snippet bertanda `[ ]`, dedup satu hit per sesi, batas 1–200), serta riwayat live
+      (`SessionLiveHistory`, `ManagedSession::read_live_messages`).
+- [ ] Paritas lanjutan Cline: checkpoint per turn dan pemulihan setelah crash saat run aktif,
+      fork/graph, metadata/status runtime lengkap, proyeksi pesan khusus UI dan backend storage alternatif.
+      Format lokal SDK ini bukan format penyimpanan Cline; belum ada session manifest sehingga
+      title/prompt/provider, `workspace_root`, dan paging sisi backend belum tersedia.
+
+
+**Tool dan layanan core lainnya:**
 - [x] Host tool opt-in `read_files`: pembacaan teks per rentang baris dan gambar
       (PNG, JPEG, GIF, WebP) sebagai input multimodal untuk model yang mendukungnya.
 - [x] Host tool opt-in `search_codebase`: batch regex dengan hasil per query, lokasi, dan konteks baris.

@@ -63,6 +63,22 @@
 //! };
 //! ```
 
+//! Sessions, persistence, and local history follow Cline's `ClineCore`
+//! (`readMessages`, `readLiveMessages`, `listHistory`, session search):
+//! ```
+//! use sontoloyo::{
+//!     AgentMessage,
+//!     core::{SessionSearchInput, SessionStore},
+//! };
+//! let dir = tempfile::tempdir().unwrap();
+//! let store = SessionStore::new(dir.path());
+//! store.save("chat", &[AgentMessage::user("read_files src/lib.rs")]).unwrap();
+//! assert_eq!(store.read_message_page("chat", 0, 10).unwrap().total, 1);
+//! let hits = store.search_messages(&SessionSearchInput::new("read_files")).unwrap();
+//! assert_eq!(hits[0].session_id, "chat");
+//! assert_eq!(hits[0].snippet, "[read_files] src/lib.rs");
+//! ```
+
 use crate::{Agent, AgentMessage};
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
@@ -106,7 +122,17 @@ pub use submit_and_exit::{
 };
 mod web_fetch;
 pub use web_fetch::{WebFetchOptions, fetch_web_content_tool, fetch_web_content_tool_with_options};
+mod managed_session;
+mod message_history;
 mod session;
+mod session_catalog;
+pub use session_catalog::RecentSession;
+mod session_live;
+mod session_store;
+pub use managed_session::*;
+pub use message_history::*;
+pub use session_live::SessionLiveHistory;
+pub use session_store::*;
 #[cfg(test)]
 mod session_fixture_tests;
 pub use agentic::agentic_compaction;
