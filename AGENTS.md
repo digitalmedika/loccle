@@ -2,7 +2,7 @@
 
 ## Project
 
-Loccle is a Rust-based AI Agent SDK that mirrors the harness of the open source Cline project.
+Loccle is a Rust-based AI Agent SDK that mirrors the harness of the open source Cline project located at /home/digitalmedika/Documents/project/cline.
 
 ## Layout
 

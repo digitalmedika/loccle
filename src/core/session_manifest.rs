@@ -136,28 +136,34 @@ pub struct StaleSession {
     pub detected_at: u64,
 }
 
-/// One manifest per session, stored beside the transcripts.
+/// One manifest per session, backed by files or a configured persistence adapter.
 #[derive(Debug, Clone)]
 pub struct SessionManifestStore {
     root: PathBuf,
+    persistence: Option<std::sync::Arc<dyn super::SessionPersistenceAdapter>>,
 }
 
 impl SessionManifestStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            persistence: None,
+        }
     }
 
     /// Share the directory of an existing transcript store.
     pub fn from_store(store: &SessionStore) -> Self {
-        Self::new(store.root())
+        Self {
+            root: store.root().to_owned(),
+            persistence: store.persistence.clone(),
+        }
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// `session-{id}.manifest.json`; `SessionStore::list` ignores it because a
-    /// dot is not a valid session ID character.
+    /// Path used by the file backend. Custom adapters need not use this path.
     pub fn path(&self, id: &str) -> io::Result<PathBuf> {
         super::session_store::validate_session_id(id)?;
         Ok(self.root.join(format!("session-{id}.manifest.json")))
@@ -194,6 +200,9 @@ impl SessionManifestStore {
     /// `InvalidData`, and symlinks or other non-regular files are rejected.
     pub fn read(&self, id: &str) -> io::Result<Option<SessionManifest>> {
         let path = self.path(id)?;
+        if let Some(adapter) = &self.persistence {
+            return adapter.read(id);
+        }
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -216,6 +225,10 @@ impl SessionManifestStore {
     /// Concurrent writers from *different* processes are last-writer-wins, just
     /// like the transcript store; `update` relies on the status lock instead.
     pub fn write(&self, manifest: &SessionManifest) -> io::Result<()> {
+        if let Some(adapter) = &self.persistence {
+            super::session_store::validate_session_id(&manifest.session_id)?;
+            return adapter.write(manifest);
+        }
         self.publish(manifest, false)
     }
 
@@ -224,7 +237,12 @@ impl SessionManifestStore {
         if manifest.version != 1 {
             manifest.version = 1;
         }
-        self.publish(&manifest, true)?;
+        if let Some(adapter) = &self.persistence {
+            super::session_store::validate_session_id(&manifest.session_id)?;
+            adapter.create(&manifest)?;
+        } else {
+            self.publish(&manifest, true)?;
+        }
         Ok(manifest)
     }
 
@@ -264,7 +282,18 @@ impl SessionManifestStore {
         }
         manifest.status_lock = expected_status_lock.saturating_add(1);
         manifest.updated_at = now_millis();
-        self.write(&manifest)?;
+        if let Some(adapter) = &self.persistence {
+            if !adapter.compare_exchange(expected_status_lock, &manifest)? {
+                let latest = self.read(id)?;
+                return Ok(StatusUpdate {
+                    updated: false,
+                    status_lock: latest.as_ref().map_or(0, |m| m.status_lock),
+                    manifest: latest,
+                });
+            }
+        } else {
+            self.write(&manifest)?;
+        }
         Ok(StatusUpdate {
             updated: true,
             status_lock: manifest.status_lock,
@@ -274,6 +303,10 @@ impl SessionManifestStore {
 
     /// Remove a manifest; missing files are not an error, so callers can retry.
     pub fn delete(&self, id: &str) -> io::Result<()> {
+        if let Some(adapter) = &self.persistence {
+            super::session_store::validate_session_id(id)?;
+            return adapter.delete(id);
+        }
         match fs::remove_file(self.path(id)?) {
             Ok(()) => self.sync_dir(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -281,12 +314,17 @@ impl SessionManifestStore {
         }
     }
 
-    /// Every manifest in the directory, sorted by session ID.
+    /// Every manifest in the backend, sorted by session ID.
     ///
     /// Only `session-{id}.manifest.json` files with a valid ID are considered,
     /// so transcripts, compaction sidecars and temporary files stay invisible. A
     /// malformed manifest is an error rather than a silently skipped session.
     pub fn list(&self) -> io::Result<Vec<SessionManifest>> {
+        if let Some(adapter) = &self.persistence {
+            let mut manifests = adapter.list()?;
+            manifests.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+            return Ok(manifests);
+        }
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),

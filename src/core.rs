@@ -140,14 +140,20 @@ mod web_fetch;
 pub use web_fetch::{WebFetchOptions, fetch_web_content_tool, fetch_web_content_tool_with_options};
 mod checkpoint;
 mod checkpoint_git;
+mod display_messages;
+mod history;
 mod managed_session;
 mod message_history;
 mod session;
 mod session_catalog;
 pub use session_catalog::RecentSession;
+mod session_graph;
 mod session_live;
 mod session_manifest;
+mod session_persistence;
 mod session_store;
+#[cfg(feature = "sqlite")]
+mod sqlite_session_persistence;
 pub use checkpoint::{
     CheckpointEntry, CheckpointError, CheckpointKind, CheckpointMetadata, CheckpointOptions,
     CheckpointRequest, CreateCheckpointHandler, checkpoint_hooks, count_user_runs,
@@ -156,14 +162,26 @@ pub use checkpoint::{
     trim_messages_before_user_run, trim_messages_to_checkpoint, upsert_checkpoint_history,
     user_run_span,
 };
+pub use display_messages::{
+    ModelToolExecution, SessionDisplayMessage, SessionDisplayMessageOrigin,
+    project_session_messages_for_display,
+};
+pub use history::{SessionHistoryMetadata, SessionHistoryRecord};
 pub use managed_session::*;
 pub use message_history::*;
+pub use session_graph::{
+    ForkSessionInput, ForkSessionMetadata, SessionForkError, SessionGraph, SessionGraphEdge,
+    create_fork_session_metadata,
+};
 pub use session_live::SessionLiveHistory;
 pub use session_manifest::{
     MAX_STATUS_ATTEMPTS, STALE_REASON, STALE_SOURCE, SessionManifest, SessionManifestStore,
     SessionStatus, SessionStatusChange, StaleSession, StatusUpdate, is_pid_alive,
 };
+pub use session_persistence::SessionPersistenceAdapter;
 pub use session_store::*;
+#[cfg(feature = "sqlite")]
+pub use sqlite_session_persistence::SqliteSessionPersistence;
 #[cfg(test)]
 mod session_fixture_tests;
 pub use agentic::agentic_compaction;

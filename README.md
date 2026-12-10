@@ -136,6 +136,21 @@ println!("{} hits", hits.len());
 Persisted formats (session manifest, compaction sidecar, checkpoint refs) are specific to loccle,
 not Cline's on-disk format.
 
+Use `read_messages` for canonical replay, and `read_display_messages` for UI presentation.
+The display projection renders recorded model-tool activities as tool blocks without
+changing the persisted transcript. Use `list_history_records` for titles, prompts, and
+usage metadata alongside the lightweight `list_history` API.
+
+To branch a persisted conversation, call `store.fork_session(ForkSessionInput::new(source, target))`
+and resume the target with `ManagedSession::resume`. Use `store.session_graph()` to read fork lineage.
+Forks copy conversation history, not the workspace or the active runtime.
+
+Session records are file-backed by default. With the `sqlite` feature, use
+`SessionStore::with_persistence_adapter(root, SqliteSessionPersistence::open(db_path)?)`
+to keep session records in SQLite while transcripts and sidecars remain files. Pass
+`SessionManifestStore::from_store(&store)` to checkpoint options so they use the
+same backend. Selecting an adapter does not migrate existing file manifests.
+
 ## Hooks and policies
 
 ```rust,no_run

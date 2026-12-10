@@ -12,6 +12,9 @@ keywords = ["agent", "ai", "llm", "sdk", "openai"]
 categories = ["development-tools", "api-bindings", "asynchronous"]
 exclude = [".env", ".env.example", "target/*", "PLAN.md", "AGENTS.md"]
 
+[features]
+sqlite = ["dep:rusqlite"]
+
 [dependencies]
 base64 = "0.23.1"
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["non-fips"] }
@@ -25,6 +28,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
 tokio-util = "0.7.20"
 regex = "1.13.2"
+rusqlite = { version = "0.32.1", features = ["bundled"], optional = true }
 ignore = "0.4.35"
 tempfile = "3.27.0"
 icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }

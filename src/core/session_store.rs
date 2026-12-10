@@ -1,10 +1,12 @@
 //! File-backed conversations, following Cline's `session/stores/atomic-file.ts`.
+use super::SessionPersistenceAdapter;
 use crate::AgentMessage;
 use serde::Serialize;
 use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tempfile::NamedTempFile;
 
@@ -12,6 +14,7 @@ use tempfile::NamedTempFile;
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     root: PathBuf,
+    pub(super) persistence: Option<Arc<dyn SessionPersistenceAdapter>>,
 }
 
 fn valid(id: &str) -> bool {
@@ -36,10 +39,26 @@ pub(crate) fn validate_session_id(id: &str) -> io::Result<()> {
 
 impl SessionStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            persistence: None,
+        }
     }
 
-    /// Directory holding transcripts, manifests, and sidecars of this store.
+    /// Keep transcripts and sidecars under `root`, with manifests in `adapter`.
+    /// Use a dedicated adapter namespace for this root. Existing file manifests
+    /// are neither migrated nor consulted when an adapter is selected.
+    pub fn with_persistence_adapter(
+        root: impl Into<PathBuf>,
+        adapter: impl SessionPersistenceAdapter + 'static,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            persistence: Some(Arc::new(adapter)),
+        }
+    }
+
+    /// Directory holding transcripts and sidecars (and manifests by default).
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -55,7 +74,15 @@ impl SessionStore {
     }
     /// Publish an empty transcript, returning AlreadyExists if the ID is taken.
     pub fn create(&self, id: &str) -> io::Result<()> {
-        self.write(id, &[], true)
+        self.create_with_messages(id, &[])
+    }
+    /// Publish the complete initial transcript without replacing another session.
+    pub(super) fn create_with_messages(
+        &self,
+        id: &str,
+        messages: &[AgentMessage],
+    ) -> io::Result<()> {
+        self.write(id, messages, true)
     }
     /// Atomically insert or replace a conversation.
     pub fn save(&self, id: &str, messages: &[AgentMessage]) -> io::Result<()> {

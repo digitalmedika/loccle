@@ -6,10 +6,9 @@
 //! Cline ranks with SQLite FTS5 (`bm25()`); this store is JSON files, so
 //! ranking, snippets, and titles are computed on read. Scores keep FTS5's
 //! convention (lower is better) but their absolute values are not comparable
-//! across implementations. The local format is not Cline's storage format:
-//! there is no session manifest, so workspace scoping, stored titles, and
-//! provider metadata are not available yet.
-use super::{RecentSession, SessionStore};
+//! across implementations. Stored titles are read from the local manifest
+//! when available. Search is not scoped by workspace.
+use super::{RecentSession, SessionManifestStore, SessionStore, history::title_for_search};
 use crate::{AgentMessage, AgentMessagePart, AgentMessageRole};
 use serde_json::Value;
 use std::{collections::HashMap, io, time::SystemTime};
@@ -27,8 +26,6 @@ const SNIPPET_TOKENS: usize = 24;
 /// Cline's `SESSION_SEARCH_TITLE_MAX_LENGTH` / `..._PREVIEW_MAX_LENGTH`.
 const TITLE_MAX_LENGTH: usize = 240;
 const PREVIEW_MAX_LENGTH: usize = 480;
-/// Cline's `inferTitleFromMessages` truncation.
-const INFERRED_TITLE_MAX_LENGTH: usize = 50;
 /// Cline's `MAX_INDEXED_TEXT_LENGTH` per message.
 const MAX_SEARCHABLE_TEXT_LENGTH: usize = 128 * 1024;
 const BM25_K1: f64 = 1.2;
@@ -54,8 +51,7 @@ impl SessionSearchInput {
 /// Cline `SessionSearchHit`: the best-ranked message in one session. `score`
 /// follows FTS5 `bm25()` (negative, lower is better). `updated_at` is the
 /// publication time of the transcript, the closest local analogue of Cline's
-/// `startedAt`; `title` is inferred from the first user message because the
-/// local format stores no title.
+/// `startedAt`; `title` is stored in the manifest or inferred from the transcript.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSearchHit {
     pub session_id: String,
@@ -237,21 +233,6 @@ fn matches_query(token: &str, query: &[String]) -> bool {
         .any(|prefix| token.starts_with(prefix.as_str()))
 }
 
-/// Cline's `inferTitleFromMessages`: the first non-empty user, then assistant,
-/// line, truncated to 50 characters.
-fn infer_title(messages: &[AgentMessage]) -> Option<String> {
-    for role in [AgentMessageRole::User, AgentMessageRole::Assistant] {
-        for message in messages.iter().filter(|message| message.role == role) {
-            let text = message.text();
-            let line = text.lines().next().unwrap_or_default().trim();
-            if !line.is_empty() {
-                return Some(truncate_chars(line, INFERRED_TITLE_MAX_LENGTH).to_owned());
-            }
-        }
-    }
-    None
-}
-
 /// Cline's `stripModeNotices`, which removes runtime notices from user text.
 pub(super) fn strip_mode_notices(input: &str) -> String {
     let (open, close) = ("<mode_notice>", "</mode_notice>");
@@ -344,8 +325,8 @@ impl SessionStore {
         })
     }
 
-    /// Cline `listHistory`: most recently saved sessions first, defaulting to
-    /// 200 rows.
+    /// Lightweight local `listHistory`: most recently saved sessions first,
+    /// defaulting to 200 rows. See [`Self::list_history_records`] for metadata.
     pub fn list_history(&self, limit: Option<usize>) -> io::Result<Vec<RecentSession>> {
         self.list_recent(limit.unwrap_or(DEFAULT_HISTORY_LIMIT))
     }
@@ -384,6 +365,7 @@ impl SessionStore {
     /// of every session, read on demand.
     fn index_documents(&self) -> io::Result<Vec<Document>> {
         let mut documents = Vec::new();
+        let manifests = SessionManifestStore::from_store(self);
         for recent in self.list_recent(MAX_SEARCH_SESSIONS)? {
             let Ok(messages) = self.read_messages(&recent.id) else {
                 continue;
@@ -391,7 +373,13 @@ impl SessionStore {
             if messages.is_empty() {
                 continue;
             }
-            let title = search_title(&infer_title(&messages).unwrap_or_else(|| recent.id.clone()));
+            // A missing or unreadable optional manifest must not hide the
+            // canonical transcript from search.
+            let manifest = manifests.read(&recent.id).ok().flatten();
+            let title = title_for_search(manifest.as_ref(), &messages)
+                .map(|title| search_title(&title))
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| recent.id.clone());
             for (ordinal, message) in messages.iter().enumerate() {
                 let text = searchable_text(message);
                 let tokens = tokenize(&text);

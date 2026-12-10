@@ -1,7 +1,7 @@
 # Loccle — Rencana Pengembangan
 
-Loccle adalah AI Agent SDK berbasis Rust yang mencontoh harness SDK cline
-(`/Users/billymontolalu/Documents/project/cline/sdk`).
+Loccle adalah AI Agent SDK berbasis Rust yang mencontoh harness SDK Cline
+(`../cline/sdk`).
 
 ## Pemetaan arsitektur cline → loccle
 
@@ -88,10 +88,23 @@ Sebelumnya hanya ada `Agent::messages`/`restore`, simpan–muat transcript manua
       daftar/pencarian (`list_history`, `search_messages` dengan peringkat BM25 ala FTS5 `bm25()`,
       snippet bertanda `[ ]`, dedup satu hit per sesi, batas 1–200), serta riwayat live
       (`SessionLiveHistory`, `ManagedSession::read_live_messages`).
-- [ ] Paritas lanjutan Cline: fork/graph sesi, metadata riwayat kaya (`title`, `prompt`, usage/cost
-      agregat — manifest sudah menyimpan `provider`, `model`, `cwd`, `workspace_root`), proyeksi pesan
-      khusus UI (`readDisplayMessages`) dan backend storage alternatif. Format lokal SDK ini bukan
-      format penyimpanan Cline.
+- [x] Fork dan graph sesi: `SessionStore::fork_session` menyalin riwayat kanonik penuh atau
+      bagian sebelum giliran pengguna yang dipilih ke ID baru. `session_graph` membaca hubungan
+      dari `metadata.fork` (acuan: `session/fork-metadata.ts`), termasuk referensi ke sumber yang
+      sudah dihapus. Tidak menyalin workspace atau sidecar compaction; checkpoint sumber hanya
+      dicatat sebagai asal-usul. Graph ini tidak mencakup relasi sub-agent atau tim.
+- [x] Metadata riwayat kaya: `read_history_record` dan `list_history_records` menambahkan judul,
+      prompt, provider/model, dan agregat token/biaya (acuan: `runtime/host/history.ts`). Metadata
+      tersimpan diprioritaskan; fallback usage menghitung metrik yang masih ada di transkrip,
+      bukan seluruh biaya historis jika pesan sudah dipangkas. `list_history` tetap ringan.
+- [x] Proyeksi pesan khusus UI: `read_display_messages` menampilkan metadata `modelToolActivities`
+      sebagai blok tool, mengikuti `ClineCore.readDisplayMessages`. Resume, fork, dan compaction
+      tetap memakai riwayat kanonik. Proyeksi memakai tipe dan payload JSON tool Loccle dan
+      hanya membaca aktivitas yang sudah tercatat; tidak menambah dukungan provider native.
+- [x] Backend penyimpanan alternatif: `SessionPersistenceAdapter` memisahkan record sesi dari
+      artefak transkrip, mengikuti adapter file/SQLite Cline di `session/services/`. Default tetap
+      manifest JSON; feature `sqlite` menambah SQLite dengan pembaruan status berbasis CAS atomik.
+      Format Loccle tidak kompatibel dengan penyimpanan Cline dan tidak ada migrasi otomatis.
 - [x] Checkpoint per turn: `checkpoint_hooks` mengambil snapshot workspace sekali per giliran user
       sebelum request model pertama (gerbang `iteration == 1`, agen root, `count_user_runs` sadar-span),
       snapshot stash-shaped berbentuk commit 2/3 parent di bawah ref privat

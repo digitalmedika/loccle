@@ -9,6 +9,18 @@ pub struct RecentSession {
     pub updated_at: SystemTime,
 }
 impl SessionStore {
+    pub(super) fn recent_session(&self, id: &str) -> io::Result<Option<RecentSession>> {
+        match fs::symlink_metadata(self.path(id)?) {
+            Ok(meta) if meta.is_file() => Ok(Some(RecentSession {
+                id: id.to_owned(),
+                updated_at: meta.modified()?,
+            })),
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// List most recently saved sessions first, without decoding transcripts.
     /// Equal timestamps are ordered by ID. A concurrent deletion is skipped.
     pub fn list_recent(&self, limit: usize) -> io::Result<Vec<RecentSession>> {
@@ -17,14 +29,8 @@ impl SessionStore {
             return Ok(records);
         }
         for id in self.list()? {
-            match fs::symlink_metadata(self.path(&id)?) {
-                Ok(meta) if meta.is_file() => records.push(RecentSession {
-                    id,
-                    updated_at: meta.modified()?,
-                }),
-                Ok(_) => (),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e),
+            if let Some(record) = self.recent_session(&id)? {
+                records.push(record);
             }
         }
         records.sort_unstable_by(|a, b| {
