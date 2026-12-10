@@ -253,7 +253,7 @@ fn infer_title(messages: &[AgentMessage]) -> Option<String> {
 }
 
 /// Cline's `stripModeNotices`, which removes runtime notices from user text.
-fn strip_mode_notices(input: &str) -> String {
+pub(super) fn strip_mode_notices(input: &str) -> String {
     let (open, close) = ("<mode_notice>", "</mode_notice>");
     let mut result = input.to_owned();
     while let Some(start) = result.find(open) {

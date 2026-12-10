@@ -79,6 +79,22 @@
 //! assert_eq!(hits[0].snippet, "[read_files] src/lib.rs");
 //! ```
 
+//! Sessions also carry a [`core::SessionManifest`]: the durable runtime record
+//! with the owning PID, status, and turn checkpoints, mirroring Cline's
+//! `session-manifest.ts`. Sessions left running by a dead process are
+//! reconciled to `failed` on resume, and [`core::checkpoint_hooks`] snapshots
+//! the workspace once per user turn:
+//! ```
+//! use sontoloyo::core::{CheckpointOptions, SessionManifestStore, checkpoint_hooks};
+//! let dir = tempfile::tempdir().unwrap();
+//! let hooks = checkpoint_hooks(CheckpointOptions::new(
+//!     std::env::current_dir().unwrap(),
+//!     "chat",
+//!     SessionManifestStore::new(dir.path()),
+//! ));
+//! # let _ = hooks;
+//! ```
+
 use crate::{Agent, AgentMessage};
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
@@ -122,16 +138,31 @@ pub use submit_and_exit::{
 };
 mod web_fetch;
 pub use web_fetch::{WebFetchOptions, fetch_web_content_tool, fetch_web_content_tool_with_options};
+mod checkpoint;
+mod checkpoint_git;
 mod managed_session;
 mod message_history;
 mod session;
 mod session_catalog;
 pub use session_catalog::RecentSession;
 mod session_live;
+mod session_manifest;
 mod session_store;
+pub use checkpoint::{
+    CheckpointEntry, CheckpointError, CheckpointKind, CheckpointMetadata, CheckpointOptions,
+    CheckpointRequest, CreateCheckpointHandler, checkpoint_hooks, count_user_runs,
+    delete_checkpoint_refs, find_checkpoint_for_run, read_checkpoint_history,
+    read_checkpoint_metadata, restored_checkpoint_metadata, retain_checkpoint_refs,
+    trim_messages_before_user_run, trim_messages_to_checkpoint, upsert_checkpoint_history,
+    user_run_span,
+};
 pub use managed_session::*;
 pub use message_history::*;
 pub use session_live::SessionLiveHistory;
+pub use session_manifest::{
+    MAX_STATUS_ATTEMPTS, STALE_REASON, STALE_SOURCE, SessionManifest, SessionManifestStore,
+    SessionStatus, SessionStatusChange, StaleSession, StatusUpdate, is_pid_alive,
+};
 pub use session_store::*;
 #[cfg(test)]
 mod session_fixture_tests;

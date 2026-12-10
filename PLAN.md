@@ -88,11 +88,20 @@ Sebelumnya hanya ada `Agent::messages`/`restore`, simpan–muat transcript manua
       daftar/pencarian (`list_history`, `search_messages` dengan peringkat BM25 ala FTS5 `bm25()`,
       snippet bertanda `[ ]`, dedup satu hit per sesi, batas 1–200), serta riwayat live
       (`SessionLiveHistory`, `ManagedSession::read_live_messages`).
-- [ ] Paritas lanjutan Cline: checkpoint per turn dan pemulihan setelah crash saat run aktif,
-      fork/graph, metadata/status runtime lengkap, proyeksi pesan khusus UI dan backend storage alternatif.
-      Format lokal SDK ini bukan format penyimpanan Cline; belum ada session manifest sehingga
-      title/prompt/provider, `workspace_root`, dan paging sisi backend belum tersedia.
-
+- [ ] Paritas lanjutan Cline: fork/graph sesi, metadata riwayat kaya (`title`, `prompt`, usage/cost
+      agregat — manifest sudah menyimpan `provider`, `model`, `cwd`, `workspace_root`), proyeksi pesan
+      khusus UI (`readDisplayMessages`) dan backend storage alternatif. Format lokal SDK ini bukan
+      format penyimpanan Cline.
+- [x] Checkpoint per turn: `checkpoint_hooks` mengambil snapshot workspace sekali per giliran user
+      sebelum request model pertama (gerbang `iteration == 1`, agen root, `count_user_runs` sadar-span),
+      snapshot stash-shaped berbentuk commit 2/3 parent di bawah ref privat
+      `refs/sontoloyo/checkpoints/{session}/{run}` dengan fallback HEAD; riwayat tersimpan di
+      `metadata.checkpoint` manifest. Pemulihan lewat `ManagedSession::restore_checkpoint` memangkas
+      transkrip ke giliran tersebut, memulihkan workspace, dan menolak restore bila `HEAD` sudah bergerak.
+- [x] Pemulihan setelah crash saat run aktif: `SessionManifest` menyimpan `pid`, `status`, `status_lock`
+      (CAS), `ended_at`, `exit_code`; sesi non-terminal milik proses yang sudah mati direkonsiliasi menjadi
+      `failed` dengan metadata `terminal_marker*` plus satu baris `hooks.jsonl`, dan `resume` mengklaim
+      sesi untuk proses baru. Transkrip yang tertinggal tetap dilengkapi lewat `read_live_messages`.
 
 **Tool dan layanan core lainnya:**
 - [x] Host tool opt-in `read_files`: pembacaan teks per rentang baris dan gambar

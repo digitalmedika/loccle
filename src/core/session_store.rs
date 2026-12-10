@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::{
     fs,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
 
@@ -22,18 +22,30 @@ fn valid(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
+/// Reject IDs that could escape the store directory or collide with the
+/// manifests and sidecars stored beside the transcripts.
+pub(crate) fn validate_session_id(id: &str) -> io::Result<()> {
+    if valid(id) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "expected 1–128 ASCII letters, digits, hyphens or underscores",
+    ))
+}
+
 impl SessionStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
 
+    /// Directory holding transcripts, manifests, and sidecars of this store.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn path(&self, id: &str) -> io::Result<PathBuf> {
-        if !valid(id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected 1–128 ASCII letters, digits, hyphens or underscores",
-            ));
-        }
+        validate_session_id(id)?;
         Ok(self.root.join(format!("session-{id}.json")))
     }
     fn sync_dir(&self) -> io::Result<()> {
