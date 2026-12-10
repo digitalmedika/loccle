@@ -462,7 +462,8 @@ pub enum ProviderErrorClass {
     Unknown,
 }
 
-/// Event streamed by an `AgentModel`.
+/// Provider-level event streamed by an [`AgentModel`]. Applications observing
+/// agent runs normally consume [`AgentEvent`] instead.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentModelEvent {
     TextDelta {
@@ -507,6 +508,9 @@ pub trait AgentModel: Send + Sync {
 // Runtime event union
 // =============================================================================
 
+/// Runtime event emitted through `Agent::subscribe` and the `on_event` hook.
+/// Each variant carries an [`AgentRuntimeStateSnapshot`]. `TurnStarted` and
+/// `TurnFinished` refer to loop iterations, not separate user messages.
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
     RunStarted {

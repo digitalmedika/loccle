@@ -9,7 +9,7 @@ Loccle adalah AI Agent SDK berbasis Rust yang mencontoh harness SDK Cline
 | ------------------- | ---------------------- | ----------------------------------------------------------------- |
 | `@cline/shared`     | `loccle::types`     | Kontrak tipe: `AgentMessage`, part, usage, event, model contract  |
 | `@cline/llms`       | `loccle::llms`      | Provider/gateway, pembuatan `AgentModel` dari `providerId`        |
-| `@cline/agents`     | `loccle::agent`     | Loop agent stateless: iterasi, event, (nanti) tools & hooks       |
+| `@cline/agents`     | `loccle::{agent, hooks, tool}` | Runtime in-memory: iterasi, event, tools, dan hooks |
 | `@cline/core`       | `loccle::core` (*)  | Stateful: session, storage, default tools, compaction             |
 
 (*) sedang dikembangkan. Untuk sementara semua modul ada di satu crate; nanti bisa
@@ -145,5 +145,12 @@ Sebelumnya hanya ada `Agent::messages`/`restore`, simpan–muat transcript manua
       dan penyambungan pesan baru tanpa mengubah transcript asli. Format sidecar khusus SDK ini.
 - Sub-agent / spawn, MCP.
 
-### Tahap 7 — Packaging
-- Pecah menjadi cargo workspace, dokumentasi API (rustdoc), CLI contoh.
+### Tahap 7 — Packaging — sedang dikerjakan
+- [x] Tegaskan batas `core` terhadap runtime: feature `core` aktif secara default;
+      `--no-default-features` mengompilasi runtime dan provider tanpa layanan stateful.
+      `sqlite` mengaktifkan `core`. API default dan jalur import tetap sama.
+- [x] Dokumentasikan lapisan API, multi-turn, event, dan semantik hasil run di rustdoc
+      dan README. Contoh README masuk doctest.
+- [ ] Evaluasi pemisahan `loccle-core` ke Cargo workspace jika perlu distribusi terpisah;
+      pertahankan `loccle` sebagai façade agar jalur import lama tetap tersedia.
+- [ ] CLI contoh.

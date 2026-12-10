@@ -5,14 +5,13 @@
 //! manifest is the durable runtime record next to a transcript: it holds the
 //! owning process ID, the session status and its optimistic status lock, and
 //! the checkpoint metadata that turn snapshots append to.
-use crate::core::SessionStore;
+use super::{SessionStore, now_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 
@@ -433,14 +432,6 @@ impl SessionManifestStore {
         file.write_all(line.as_bytes())?;
         file.sync_all()
     }
-}
-
-/// Unix epoch milliseconds.
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or_default()
 }
 
 /// Whether `pid` still exists. `EPERM` counts as alive, as in Cline; PID 0 is

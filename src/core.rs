@@ -1,5 +1,11 @@
 //! Stateful services that are independent of the model provider.
 //!
+//! Available with the `core` Cargo feature (enabled by default). Use
+//! [`ManagedSession`] for a runtime with automatic transcript persistence, or
+//! [`SessionStore`] for direct access to persisted history without a running agent.
+//! Use [`SessionStore::read_messages`] for replay and
+//! [`SessionStore::read_display_messages`] for UI presentation.
+//!
 //! Register the local reader explicitly. For a vision-capable model, enable
 //! image input through tool-context metadata (off by default):
 //! ```
@@ -98,6 +104,14 @@
 use crate::{Agent, AgentMessage};
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
+
+/// Clock for persisted session and checkpoint timestamps.
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
 
 mod apply_patch;
 mod ask_question;
@@ -245,23 +259,25 @@ fn write_json_atomic(path: &Path, value: &impl Serialize) -> io::Result<()> {
             "expected a file path",
         ));
     }
-    let tmp = path.with_file_name(crate::types::create_uid(".transcript"));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".transcript_");
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let file = opts.open(&tmp)?;
-    let result = (|| {
-        let mut writer = io::BufWriter::new(file);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o600));
+    }
+    let mut tmp = builder.tempfile_in(parent)?;
+    {
+        let mut writer = io::BufWriter::new(tmp.as_file_mut());
         serde_json::to_writer(&mut writer, value)?;
         io::Write::flush(&mut writer)?;
-        drop(writer);
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
     }
-    result
+    tmp.persist(path)?;
+    Ok(())
 }
 
 /// Read a local transcript. Malformed or unsupported files are not treated as empty sessions.
@@ -305,7 +321,8 @@ mod tests {
     }
     #[test]
     fn transcript_round_trip_and_version_check() {
-        let path = std::env::temp_dir().join(crate::types::create_uid("session-test"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
         let message = AgentMessage::user("halo");
         save_transcript(&path, &[]).unwrap();
         save_transcript(&path, std::slice::from_ref(&message)).unwrap();
@@ -318,6 +335,5 @@ mod tests {
             load_transcript(&path).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
-        fs::remove_file(path).unwrap();
     }
 }

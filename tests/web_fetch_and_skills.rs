@@ -1,4 +1,5 @@
 //! End-to-end integration tests for `fetch_web_content` and `skills` host tools.
+#![cfg(feature = "core")]
 
 use std::collections::HashMap;
 use std::fs;

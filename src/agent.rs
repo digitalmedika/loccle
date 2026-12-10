@@ -1,4 +1,4 @@
-//! Stateless agent loop (equivalent to `@cline/agents` `AgentRuntime`).
+//! In-memory agent loop (equivalent to `@cline/agents` `AgentRuntime`).
 //!
 //! Stages 1–4: conversation loop, full tool calling, 7-stage lifecycle hooks, plugins,
 //! `prepare_turn` request projection, tool policies & approval, transient provider error
@@ -317,6 +317,8 @@ struct ExecutedToolOutcome {
 
 type ListenerEntry = (SubscriptionId, AgentEventListener);
 
+/// Runs an agent conversation without persisting it. The instance retains
+/// messages across runs; the host owns everything outside that instance.
 pub struct Agent {
     model: Arc<dyn AgentModel>,
     message_model_info: Option<ModelInfoRef>,
@@ -453,7 +455,9 @@ impl Agent {
         self.hooks.register(hooks);
     }
 
-    /// Start a run with new user input.
+    /// Append new user input to the current conversation and run the agent.
+    /// Inspect [`AgentRunResult::status`] to distinguish completion, abort,
+    /// and failure. Call `run` again on the same agent for a follow-up message.
     pub async fn run(&mut self, input: impl Into<AgentRunInput>) -> AgentRunResult {
         self.execute(Some(input.into())).await
     }
@@ -518,6 +522,7 @@ impl Agent {
         }
     }
 
+    /// Canonical conversation history, not the projection sent to the model.
     pub fn messages(&self) -> &[AgentMessage] {
         &self.state.messages
     }

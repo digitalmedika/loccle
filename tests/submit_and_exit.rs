@@ -2,6 +2,7 @@
 //! `lifecycle.completes_run = true`, `CompletionPolicy::require_tool()` reminder loop,
 //! minimum summary validation, fallible host verifier rejection without premature exit,
 //! and timeout handling without automatic retries.
+#![cfg(feature = "core")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

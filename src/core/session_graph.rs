@@ -138,7 +138,7 @@ impl SessionStore {
         };
         let manifests = SessionManifestStore::from_store(self);
         let source_manifest = manifests.read(input.source_session_id)?;
-        let now = crate::types::now_millis();
+        let now = super::now_millis();
         let mut metadata = create_fork_session_metadata(ForkSessionMetadata {
             metadata: source_manifest.as_ref().map(|manifest| &manifest.metadata),
             forked_from_session_id: input.source_session_id,

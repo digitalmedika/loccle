@@ -1,5 +1,5 @@
 //! Exercise the registered tool through the SDK without a network provider.
-#![cfg(any(unix, windows))]
+#![cfg(all(feature = "core", any(unix, windows)))]
 
 use futures::{StreamExt, stream};
 use serde_json::json;

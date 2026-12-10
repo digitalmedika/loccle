@@ -2,6 +2,18 @@
 //!
 //! Rust-based AI Agent SDK modeled after the Cline SDK harness.
 //!
+//! ## API layers
+//!
+//! - [`types`]: shared message, event, and model contracts.
+//! - [`llms`]: provider adapters that implement [`AgentModel`].
+//! - [`agent`], [`hooks`], [`tool`]: the in-memory runtime and extension points.
+//! - `core`: optional sessions, persistence, compaction, and host tools.
+//!
+//! The `core` feature is on by default; disable default features to build the
+//! runtime and providers without stateful services. `sqlite` enables `core`
+//! and adds an alternate session-record backend. Standard runtime imports,
+//! such as [`Agent`] and [`AgentConfig`], are re-exported from the crate root.
+//!
 //! ```no_run
 //! use serde::{Deserialize, Serialize};
 //! use serde_json::json;
@@ -52,6 +64,7 @@
 //! ```
 
 pub mod agent;
+#[cfg(feature = "core")]
 pub mod core;
 pub mod error;
 pub mod hooks;

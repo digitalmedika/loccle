@@ -2,6 +2,7 @@
 //! input validation, verbatim/multimodal answers, empty-answer rejection,
 //! `ToolSuccess` continuation context, unbounded wait without timeout,
 //! `abort()` cancellation, and OpenAI-compatible HTTP SSE image forwarding.
+#![cfg(feature = "core")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

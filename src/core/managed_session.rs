@@ -1,7 +1,7 @@
 use super::{
     CheckpointError, CheckpointKind, MAX_STATUS_ATTEMPTS, SessionLiveHistory, SessionManifest,
     SessionManifestStore, SessionStatus, SessionStatusChange, SessionStore, StaleSession,
-    find_checkpoint_for_run, read_checkpoint_history, restored_checkpoint_metadata,
+    find_checkpoint_for_run, now_millis, read_checkpoint_history, restored_checkpoint_metadata,
     trim_messages_to_checkpoint,
 };
 use crate::{
@@ -375,10 +375,6 @@ impl SessionIdentity {
             cwd: config.cwd.clone(),
         }
     }
-}
-
-fn now_millis() -> u64 {
-    crate::types::now_millis()
 }
 
 impl ManagedSession {

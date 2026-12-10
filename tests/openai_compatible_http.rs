@@ -357,6 +357,7 @@ async fn recovers_from_http_400_context_length_exceeded_via_prepare_turn() {
 }
 
 #[tokio::test]
+#[cfg(feature = "core")]
 async fn read_files_sends_text_and_a_separate_user_image_over_http() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use std::fs;

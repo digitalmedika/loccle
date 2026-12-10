@@ -7,7 +7,7 @@ Loccle is an SDK, not an application: you supply the model provider, the tools, 
 
 ## Features
 
-- **Stateless agent loop** — iterations, streaming events, tool execution, abort + steering handles.
+- **In-memory agent loop** — multi-turn conversations, streaming events, tool execution, abort + steering handles.
 - **OpenAI-compatible provider** — Chat Completions over SSE, includes the `openai` alias. Text, reasoning deltas, tool-call deltas, usage, and finish reason are parsed.
 - **Typed tools** — `create_tool` / `try_create_tool` with schema normalization and JSON argument repair.
 - **7 hook stages** — `before_run`, `after_run`, `before_model`, `after_model`, `before_tool`, `after_tool`, `on_event`, with stop/skip/override/append-context controls.
@@ -28,6 +28,27 @@ serde_json = "1"
 ```
 
 Requires Rust 1.85 or newer (edition 2024).
+
+| Cargo feature | What it includes |
+| --- | --- |
+| `core` (default) | `loccle::core`: sessions, persistence, compaction, and opt-in host tools. |
+| `sqlite` | Enables `core` and adds SQLite session records. |
+| No default features | In-memory runtime, typed tools, hooks, and provider adapters. Set `default-features = false` on the `loccle` dependency. |
+
+## API guide
+
+| Need | Start here |
+| --- | --- |
+| Send messages and follow-ups | `Agent::new(AgentConfig)`, then `Agent::run(input)` for each message. `continue_run()` adds no user message. |
+| Consume streaming output | `Agent::subscribe` for `AgentEvent`; use the returned ID with `unsubscribe`. `AgentModelEvent` is the provider stream contract. |
+| Use a custom provider | Implement `AgentModel` and pass it via `AgentConfig::model`. |
+| Extend or constrain the runtime | Register typed tools via `create_tool`, hooks via `AgentRuntimeHooks`, and approval through `ToolPolicy` and `AgentConfig::request_tool_approval`. |
+| Save and reopen conversations | With `core`, use `ManagedSession::create` or `resume`. For host-managed persistence, take `Agent::messages()` and restore with `Agent::restore`. |
+
+See the [Rust API reference](https://docs.rs/loccle). `Agent::run` returns an
+`AgentRunResult` even when execution fails or is aborted. Check `result.status`.
+For `ManagedSession::run`, an `Ok(result)` means persistence succeeded; still
+check the run status. A `SessionSaveError` retains the original run result.
 
 ## Quick start
 
@@ -87,6 +108,9 @@ let get_weather = create_tool(
 .arced();
 
 let agent = Agent::new(AgentConfig {
+    provider_id: "openai".into(),
+    model_id: "gpt-4o-mini".into(),
+    api_key: std::env::var("OPENAI_API_KEY").ok(),
     tools: vec![get_weather],
     ..Default::default()
 })?;
@@ -97,9 +121,10 @@ let agent = Agent::new(AgentConfig {
 Host tools are registered explicitly. `cwd` is not a security sandbox; pair writing tools with policies or approval:
 
 ```rust,no_run
+# #[cfg(feature = "core")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
 use loccle::{AgentConfig, core::{editor_tool, read_files_tool, search_codebase_tool}};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
 let config = AgentConfig {
     cwd: Some(std::env::current_dir()?),
     tools: vec![
@@ -110,27 +135,39 @@ let config = AgentConfig {
     ..Default::default()
 };
 # Ok(())
-# }
+}
+# #[cfg(not(feature = "core"))]
+# fn main() {}
 ```
 
 ## Sessions, persistence, and history
 
 ```rust,no_run
+# #[cfg(feature = "core")]
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
 use loccle::{AgentConfig, AgentMessage};
 use loccle::core::{ManagedSession, SessionSearchInput, SessionStore};
 
-# #[tokio::main]
-# async fn main() -> Result<(), Box<dyn std::error::Error>> {
 let store = SessionStore::new("agent-sessions");
-let mut session = ManagedSession::create(store.clone(), "chat", AgentConfig::default())?;
+let config = AgentConfig {
+    provider_id: "openai".into(),
+    model_id: "gpt-4o-mini".into(),
+    api_key: std::env::var("OPENAI_API_KEY").ok(),
+    ..Default::default()
+};
+let mut session = ManagedSession::create(store.clone(), "chat", config)?;
 
-session.run("read_files src/lib.rs").await;
+let result = session.run("Help me review src/lib.rs").await?;
+assert_eq!(result.status, loccle::AgentRunStatus::Completed);
 let messages: Vec<AgentMessage> = session.read_live_messages()?;
 
-let hits = store.search_messages(&SessionSearchInput::new("read_files"))?;
-println!("{} hits", hits.len());
+let hits = store.search_messages(&SessionSearchInput::new("review"))?;
+println!("{} messages, {} hits", messages.len(), hits.len());
 # Ok(())
-# }
+}
+# #[cfg(not(feature = "core"))]
+# fn main() {}
 ```
 
 Persisted formats (session manifest, compaction sidecar, checkpoint refs) are specific to loccle,
@@ -181,32 +218,36 @@ cargo run --example robustness_and_steering
 
 ## Architecture
 
-Dependency direction mirrors Cline: `types ← llms ← agent ← core`. No cycles.
+Dependency direction mirrors Cline: `core` builds on the runtime (`agent`,
+`hooks`, `tool`); the runtime uses shared `types` and the provider gateway.
+Provider adapters depend on shared contracts (`types`, `error`), not the
+runtime or `core`. No lower layer depends on `core`.
 
 | Module | Responsibility |
 | --- | --- |
 | `loccle::types` | Shared contracts: messages, parts, usage, model events/requests, `AgentModel`, `AgentEvent`, `CompletionPolicy` |
 | `loccle::llms` | Provider gateway, `create_model`, OpenAI-compatible SSE streaming, error classification |
-| `loccle::agent` | Stateless loop: iterations, events, tool execution, retry, steering |
+| `loccle::agent` | In-memory loop: iterations, events, tool execution, retry, steering |
 | `loccle::hooks` | Hook stages, plugins, tool policy/approval, `prepare_turn`, steering handlers |
 | `loccle::tool` | `AgentTool` trait, typed builders, schema/argument normalization |
 | `loccle::core` | Stateful layer: sessions, persistence, history, checkpoints, compaction, host tools |
 
-The crate is currently a single package; a cargo workspace split (`loccle-shared`, `-llms`,
-`-agents`, `-core`) is planned.
+The crate remains a single package. The `core` feature is the first packaging
+boundary; a Cargo workspace split is deferred.
 
 ## Not implemented yet
 
 - Native providers: Anthropic, Gemini, OpenAI Responses, OpenRouter, Ollama.
 - Model catalog (`ModelInfo`: context window, pricing, capabilities) and cost accounting.
 - Sub-agents / spawn, MCP.
-- Session fork/graph, rich history metadata, alternate storage backends.
 
 ## Testing
 
 ```bash
 cargo test
 cargo test --test openai_compatible_http
+cargo test --no-default-features
+cargo test --all-features
 ```
 
 Tests do not require network access; HTTP integration tests use local mock SSE servers.

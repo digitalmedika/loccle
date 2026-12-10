@@ -1,5 +1,6 @@
 //! Verify that either editing interface can be registered on its own and driven
 //! through the normal tool-call loop without a provider or real user files.
+#![cfg(feature = "core")]
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use loccle::{

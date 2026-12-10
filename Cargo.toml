@@ -12,12 +12,27 @@ keywords = ["agent", "ai", "llm", "sdk", "openai"]
 categories = ["development-tools", "api-bindings", "asynchronous"]
 exclude = [".env", ".env.example", "target/*", "PLAN.md", "AGENTS.md"]
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
-sqlite = ["dep:rusqlite"]
+default = ["core"]
+core = [
+    "dep:aws-lc-rs",
+    "dep:base64",
+    "dep:icu_normalizer",
+    "dep:ignore",
+    "dep:nix",
+    "dep:regex",
+    "dep:tempfile",
+    "tokio/io-util",
+    "tokio/process",
+]
+sqlite = ["core", "dep:rusqlite"]
 
 [dependencies]
-base64 = "0.23.1"
-aws-lc-rs = { version = "1.19.0", default-features = false, features = ["non-fips"] }
+base64 = { version = "0.23.1", optional = true }
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["non-fips"], optional = true }
 async-stream = "0.3.6"
 async-trait = "0.1.92"
 futures = "0.3.34"
@@ -25,17 +40,17 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "s
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
+tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time"] }
 tokio-util = "0.7.20"
-regex = "1.13.2"
+regex = { version = "1.13.2", optional = true }
 rusqlite = { version = "0.32.1", features = ["bundled"], optional = true }
-ignore = "0.4.35"
-tempfile = "3.27.0"
-icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+ignore = { version = "0.4.35", optional = true }
+tempfile = { version = "3.27.0", optional = true }
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"], optional = true }
 
 [dev-dependencies]
 dotenvy = "0.15.7"
 tokio = { version = "1.54.1", features = ["full"] }
 
 [target."cfg(unix)".dependencies]
-nix = { version = "0.32.0", features = ["signal"] }
+nix = { version = "0.32.0", features = ["signal"], optional = true }

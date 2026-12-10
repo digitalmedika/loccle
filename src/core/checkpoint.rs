@@ -6,16 +6,14 @@
 //! user turn reaches the model, kept under a private ref and recorded in the
 //! session manifest metadata. Snapshots never run in a non-repository, and a
 //! clean worktree falls back to a HEAD commit entry.
-use super::{SessionManifestStore, SessionStatusChange, checkpoint_git};
-use crate::hooks::AgentRuntimeHooks;
-use crate::{AgentMessage, AgentMessageRole};
+use super::{SessionManifestStore, SessionStatusChange, checkpoint_git, now_millis};
+use crate::{AgentMessage, AgentMessageRole, AgentRuntimeHooks};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// Cline's `CheckpointEntry.kind`.
@@ -89,13 +87,6 @@ impl std::fmt::Display for CheckpointError {
 }
 
 impl std::error::Error for CheckpointError {}
-
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or_default()
-}
 
 fn metadata_of(message: &AgentMessage) -> Option<&Map<String, Value>> {
     message.metadata.as_ref()
