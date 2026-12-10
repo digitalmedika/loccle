@@ -10,6 +10,7 @@ Loccle is an SDK, not an application: you supply the model provider, the tools, 
 - **In-memory agent loop** — multi-turn conversations, streaming events, tool execution, abort + steering handles.
 - **OpenAI-compatible provider** — Chat Completions over SSE, includes the `openai` alias. Text, reasoning deltas, tool-call deltas, usage, and finish reason are parsed.
 - **Anthropic provider** — native Messages API over SSE, with client tool calls, image tool results, and prompt-cache usage.
+- **Gemini and OpenAI Responses providers** — native SSE, local function calls, image tool results, reasoning replay, and optional provider web search.
 - **Typed tools** — `create_tool` / `try_create_tool` with schema normalization and JSON argument repair.
 - **7 hook stages** — `before_run`, `after_run`, `before_model`, `after_model`, `before_tool`, `after_tool`, `on_event`, with stop/skip/override/append-context controls.
 - **Plugins** — lazy one-time setup contributing tools and hooks, preserved across `restore()`.
@@ -78,6 +79,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+### Gemini and OpenAI Responses
+
+Set `provider_id` and credentials in `AgentConfig`, or use `examples/simple.rs`
+with `PROVIDER_ID`, `PROVIDER_MODEL`, and `PROVIDER_API_KEY` in `.env`.
+Leave `PROVIDER_BASE_URL` empty to use the default endpoint.
+
+| Provider ID | Default endpoint | Native `model_options` examples |
+| --- | --- | --- |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse` | `generationConfig: {"maxOutputTokens": 4096, "thinkingConfig": {"includeThoughts": true}}` |
+| `openai-responses` (alias `openai-native`) | `https://api.openai.com/v1/responses` | `max_output_tokens: 4096`, `reasoning: {"effort": "low", "summary": "auto"}` |
+
+For a proxy, Gemini appends `/v1beta` unless the base already ends in an API
+version. OpenAI Responses appends `/responses` to the base API prefix. The
+existing `openai` ID still uses Chat Completions.
+
+Gemini preserves signed parts and Responses replays supported output items from
+the local transcript. Responses defaults to `store: false` and requests encrypted
+reasoning. No server-side conversation ID is needed. Reasoning and tool support
+depend on the selected model.
+
+Both providers accept `ModelTool::WebSearch(WebSearchModelTool::default())` on
+supported models. Gemini does not accept additional search options; Responses
+supports `allowed_domains` and `user_location`, not `blocked_domains` or
+`max_uses`. A local tool named `web_search` takes precedence. Native searches are
+executed and potentially billed by the provider, not run through local tool approval.
 
 ### Anthropic
 
@@ -293,6 +320,7 @@ boundary; a Cargo workspace split is deferred.
 cargo test
 cargo test --test openai_compatible_http
 cargo test --test anthropic_http
+cargo test --test native_providers_http
 cargo test --no-default-features
 cargo test --all-features
 ```

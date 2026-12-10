@@ -74,8 +74,11 @@ dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← 
 ### Tahap 5 — Provider tambahan (`llms`) — sebagian selesai
 - [x] `anthropic`: Messages API native via SSE, tool lokal, hasil tool bergambar, penggunaan cache, dan klasifikasi error.
 - [x] `model_tools` terpisah dari tool lokal, seperti Cline. Anthropic mendukung `web_search_20250305`, sitasi, dan kelanjutan `pause_turn`; tool lokal dengan nama sama tetap diutamakan.
-- Berbeda dari Cline, adapter Anthropic langsung memakai HTTP. Blok pencarian disimpan di metadata untuk replay; replay signed thinking di luar respons yang memerlukan metadata tersebut belum didukung. Provider lain belum mendukung `model_tools`.
-- Provider native yang belum didukung: Gemini, OpenAI Responses, OpenRouter, Ollama.
+- Berbeda dari Cline, adapter Anthropic langsung memakai HTTP. Blok pencarian disimpan di metadata untuk replay; replay signed thinking di luar respons yang memerlukan metadata tersebut belum didukung.
+- [x] `gemini`: `streamGenerateContent` via SSE, tool lokal, hasil bergambar, usage dan thought signature untuk replay, serta `googleSearch` dan metadata grounding. Normalisasi versi URL mengikuti `providers/vendors/google.ts` Cline.
+- [x] `openai-responses` (+ alias Cline `openai-native`): Responses API via SSE, tool lokal, hasil bergambar, usage, reasoning summary, dan `web_search`. Output item yang didukung, termasuk reasoning terenkripsi, disimpan untuk replay lokal.
+- Berbeda dari Cline, kedua adapter langsung memakai HTTP dan membaca opsi native tanpa pemetaan katalog. Alias lama `openai` tetap memakai Chat Completions agar tidak merusak konfigurasi yang ada. Responses tidak memakai `previous_response_id` untuk kelanjutan sesi.
+- Provider yang belum didukung: OpenRouter dan Ollama.
 - Katalog model (`ModelInfo`: context window, harga, kapabilitas) & perhitungan biaya.
 
 ### Tahap 6 — Core (stateful) — sedang dikerjakan

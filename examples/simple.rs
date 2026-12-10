@@ -1,6 +1,6 @@
-//! Simple agent example using an OpenAI-compatible provider.
+//! Simple agent example using any built-in provider.
 //!
-//! `PROVIDER_API_KEY`, `PROVIDER_BASE_URL`, and `PROVIDER_MODEL` are read from
+//! `PROVIDER_ID`, `PROVIDER_API_KEY`, `PROVIDER_BASE_URL`, and `PROVIDER_MODEL` are read from
 //! the environment or a `.env` file at the project root:
 //!
 //! ```sh
@@ -24,13 +24,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut agent = Agent::new(AgentConfig {
-        provider_id: "openai-compatible".into(),
+        provider_id: std::env::var("PROVIDER_ID").unwrap_or_else(|_| "openai-compatible".into()),
         model_id: std::env::var("PROVIDER_MODEL").unwrap_or_else(|_| "your-model-name".into()),
         api_key: std::env::var("PROVIDER_API_KEY").ok(),
-        base_url: Some(
-            std::env::var("PROVIDER_BASE_URL")
-                .unwrap_or_else(|_| "https://your-provider.com/v1".into()),
-        ),
+        base_url: std::env::var("PROVIDER_BASE_URL").ok(),
         system_prompt: Some("You are a concise assistant.".into()),
         ..Default::default()
     })?;

@@ -5,7 +5,10 @@
 
 pub mod anthropic;
 pub mod error_classification;
+pub mod gemini;
+mod native;
 pub mod openai_compatible;
+pub mod openai_responses;
 pub mod sse;
 
 use std::collections::HashMap;
@@ -19,10 +22,13 @@ pub use error_classification::{
     classify_http_error, classify_provider_error, classify_provider_error_value,
     is_retryable_http_status, is_retryable_provider_error, is_retryable_provider_error_value,
 };
+pub use gemini::GeminiModel;
 pub use openai_compatible::OpenAICompatibleModel;
+pub use openai_responses::OpenAIResponsesModel;
 
 pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
+pub const GEMINI_DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
 /// Configuration for a single provider.
 #[derive(Debug, Clone, Default)]
@@ -35,7 +41,14 @@ pub struct ProviderConfig {
 }
 
 /// Currently supported provider IDs.
-pub const SUPPORTED_PROVIDERS: &[&str] = &["openai-compatible", "openai", "anthropic"];
+pub const SUPPORTED_PROVIDERS: &[&str] = &[
+    "openai-compatible",
+    "openai",
+    "anthropic",
+    "gemini",
+    "openai-responses",
+    "openai-native",
+];
 
 /// Build an `AgentModel` from a provider configuration.
 pub fn create_model(config: ProviderConfig) -> Result<Arc<dyn AgentModel>, AgentError> {
@@ -44,6 +57,24 @@ pub fn create_model(config: ProviderConfig) -> Result<Arc<dyn AgentModel>, Agent
         return Err(AgentError::InvalidConfig("modelId is required".into()));
     }
     match config.provider_id.trim() {
+        "gemini" => Ok(Arc::new(GeminiModel::new(
+            config
+                .base_url
+                .filter(|url| !url.trim().is_empty())
+                .unwrap_or_else(|| GEMINI_DEFAULT_BASE_URL.into()),
+            model_id,
+            config.api_key,
+            config.headers,
+        )?)),
+        "openai-responses" | "openai-native" => Ok(Arc::new(OpenAIResponsesModel::new(
+            config
+                .base_url
+                .filter(|url| !url.trim().is_empty())
+                .unwrap_or_else(|| OPENAI_DEFAULT_BASE_URL.into()),
+            model_id,
+            config.api_key,
+            config.headers,
+        )?)),
         "anthropic" => {
             let base_url = config
                 .base_url
