@@ -71,8 +71,11 @@ dengan arah dependensi yang sama seperti cline (`shared ← llms ← agents ← 
       `notify_pending_user_message` untuk menginterupsi stream aktif.
 - [x] Contoh `examples/robustness_and_steering.rs`, unit test, dan integration test HTTP.
 
-### Tahap 5 — Provider tambahan (`llms`) — ditunda
-- Provider native: Anthropic, Gemini, OpenAI Responses, OpenRouter, Ollama.
+### Tahap 5 — Provider tambahan (`llms`) — sebagian selesai
+- [x] `anthropic`: Messages API native via SSE, tool lokal, hasil tool bergambar, penggunaan cache, dan klasifikasi error.
+- [x] `model_tools` terpisah dari tool lokal, seperti Cline. Anthropic mendukung `web_search_20250305`, sitasi, dan kelanjutan `pause_turn`; tool lokal dengan nama sama tetap diutamakan.
+- Berbeda dari Cline, adapter Anthropic langsung memakai HTTP. Blok pencarian disimpan di metadata untuk replay; replay signed thinking di luar respons yang memerlukan metadata tersebut belum didukung. Provider lain belum mendukung `model_tools`.
+- Provider native yang belum didukung: Gemini, OpenAI Responses, OpenRouter, Ollama.
 - Katalog model (`ModelInfo`: context window, harga, kapabilitas) & perhitungan biaya.
 
 ### Tahap 6 — Core (stateful) — sedang dikerjakan

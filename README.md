@@ -9,6 +9,7 @@ Loccle is an SDK, not an application: you supply the model provider, the tools, 
 
 - **In-memory agent loop** — multi-turn conversations, streaming events, tool execution, abort + steering handles.
 - **OpenAI-compatible provider** — Chat Completions over SSE, includes the `openai` alias. Text, reasoning deltas, tool-call deltas, usage, and finish reason are parsed.
+- **Anthropic provider** — native Messages API over SSE, with client tool calls, image tool results, and prompt-cache usage.
 - **Typed tools** — `create_tool` / `try_create_tool` with schema normalization and JSON argument repair.
 - **7 hook stages** — `before_run`, `after_run`, `before_model`, `after_model`, `before_tool`, `after_tool`, `on_event`, with stop/skip/override/append-context controls.
 - **Plugins** — lazy one-time setup contributing tools and hooks, preserved across `restore()`.
@@ -77,6 +78,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+### Anthropic
+
+```rust,no_run
+use loccle::{Agent, AgentConfig};
+use serde_json::{Map, json};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let agent = Agent::new(AgentConfig {
+    provider_id: "anthropic".into(),
+    model_id: std::env::var("ANTHROPIC_MODEL")?,
+    api_key: Some(std::env::var("ANTHROPIC_API_KEY")?),
+    model_options: Map::from_iter([("max_tokens".into(), json!(8192))]),
+    ..Default::default()
+})?;
+# Ok(())
+# }
+```
+
+The default endpoint is `https://api.anthropic.com/v1/messages`. For a proxy,
+set `base_url` to its API root or a prefix ending in `/v1`. `max_tokens`
+defaults to `4096`.
+
+To enable Anthropic's native web search, add this field to `AgentConfig`:
+
+```rust
+use loccle::{AgentConfig, ModelTool, WebSearchModelTool};
+
+let config = AgentConfig {
+    model_tools: vec![ModelTool::WebSearch(WebSearchModelTool {
+        max_uses: Some(3),
+        ..Default::default()
+    })],
+    ..Default::default()
+};
+```
+
+Anthropic runs the search without invoking local tools or their approval hooks.
+Searches may incur provider charges. Set `allowed_domains` or `blocked_domains`
+to restrict results. Tool activity appears in `ToolStarted` and `ToolFinished`
+events and in `metadata.modelToolActivities`; citations are available in
+`metadata.citations`. Display citations alongside Claude's answer. Keep canonical
+message metadata intact when resuming a conversation: it contains the encrypted
+search results required for replay. A local tool with the same name takes precedence.
+Native search is not supported by Loccle's OpenAI Chat Completions adapter.
 
 ## Tools
 
@@ -226,7 +272,7 @@ runtime or `core`. No lower layer depends on `core`.
 | Module | Responsibility |
 | --- | --- |
 | `loccle::types` | Shared contracts: messages, parts, usage, model events/requests, `AgentModel`, `AgentEvent`, `CompletionPolicy` |
-| `loccle::llms` | Provider gateway, `create_model`, OpenAI-compatible SSE streaming, error classification |
+| `loccle::llms` | Provider gateway, `create_model`, OpenAI-compatible and Anthropic SSE streaming, error classification |
 | `loccle::agent` | In-memory loop: iterations, events, tool execution, retry, steering |
 | `loccle::hooks` | Hook stages, plugins, tool policy/approval, `prepare_turn`, steering handlers |
 | `loccle::tool` | `AgentTool` trait, typed builders, schema/argument normalization |
@@ -237,7 +283,7 @@ boundary; a Cargo workspace split is deferred.
 
 ## Not implemented yet
 
-- Native providers: Anthropic, Gemini, OpenAI Responses, OpenRouter, Ollama.
+- Native providers: Gemini, OpenAI Responses, OpenRouter, Ollama.
 - Model catalog (`ModelInfo`: context window, pricing, capabilities) and cost accounting.
 - Sub-agents / spawn, MCP.
 
@@ -246,6 +292,7 @@ boundary; a Cargo workspace split is deferred.
 ```bash
 cargo test
 cargo test --test openai_compatible_http
+cargo test --test anthropic_http
 cargo test --no-default-features
 cargo test --all-features
 ```

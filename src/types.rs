@@ -432,13 +432,54 @@ impl CompletionPolicy {
 // Model adapter contract
 // =============================================================================
 
+/// A tool executed by the inference provider, not by the local tool registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelTool {
+    WebSearch(WebSearchModelTool),
+}
+
+impl ModelTool {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::WebSearch(_) => "web_search",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebSearchModelTool {
+    pub max_uses: Option<u32>,
+    pub allowed_domains: Option<Vec<String>>,
+    pub blocked_domains: Option<Vec<String>>,
+    pub user_location: Option<WebSearchUserLocation>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebSearchUserLocation {
+    pub country: Option<String>,
+    pub region: Option<String>,
+    pub city: Option<String>,
+    pub timezone: Option<String>,
+}
+
+pub(crate) const MODEL_TOOL_ACTIVITIES: &str = "modelToolActivities";
+
 #[derive(Debug, Clone, Default)]
 pub struct AgentModelRequest {
     pub system_prompt: Option<String>,
     pub messages: Vec<AgentMessage>,
     pub tools: Vec<AgentToolDefinition>,
+    pub model_tools: Vec<ModelTool>,
     /// Extra options merged into the request body (e.g. `temperature`).
     pub options: Map<String, Value>,
+}
+
+impl AgentModelRequest {
+    pub(crate) fn active_model_tools(&self) -> impl Iterator<Item = &ModelTool> {
+        self.model_tools
+            .iter()
+            .filter(|tool| !self.tools.iter().any(|local| local.name == tool.name()))
+    }
 }
 
 /// Why a model turn stopped producing output.
@@ -448,6 +489,7 @@ pub enum AgentModelFinishReason {
     Unknown,
     Stop,
     ToolCalls,
+    PauseTurn,
     MaxTokens,
     ContentFilter,
     Aborted,
@@ -481,12 +523,24 @@ pub enum AgentModelEvent {
         input: Option<Value>,
         metadata: Option<Value>,
     },
+    /// A provider-executed tool call. Never scheduled for local execution.
+    ModelToolCall {
+        call: AgentToolCallPart,
+    },
+    /// A result from a provider-executed tool.
+    ModelToolResult {
+        result: AgentToolResultPart,
+    },
+    /// Provider-specific replay data or citations to persist on the assistant message.
+    MessageMetadata {
+        metadata: Map<String, Value>,
+    },
     Usage {
         usage: AgentUsage,
     },
     Finish {
         reason: AgentModelFinishReason,
-        /// HTTP `X-Request-ID` of the surfaced response, when exposed by the provider.
+        /// HTTP request ID of the surfaced response, when exposed by the provider.
         request_id: Option<String>,
         error: Option<String>,
         error_class: Option<ProviderErrorClass>,

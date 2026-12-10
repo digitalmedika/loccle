@@ -1,11 +1,10 @@
 //! Presentation-only projection of the canonical session transcript.
 use super::session_store::SessionStore;
+use crate::types::MODEL_TOOL_ACTIVITIES;
 use crate::{AgentMessage, AgentMessagePart, AgentMessageRole};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::io;
-
-const MODEL_TOOL_ACTIVITIES: &str = "modelToolActivities";
 
 /// Whether the model tool ran in the client or at the provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

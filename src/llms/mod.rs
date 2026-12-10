@@ -3,6 +3,7 @@
 //! `create_model` acts like `createGateway({ providerConfigs }).createAgentModel(...)`
 //! in Cline: turning a `providerId` and credentials into an `Arc<dyn AgentModel>`.
 
+pub mod anthropic;
 pub mod error_classification;
 pub mod openai_compatible;
 pub mod sse;
@@ -13,6 +14,7 @@ use std::sync::Arc;
 use crate::error::AgentError;
 use crate::types::AgentModel;
 
+pub use anthropic::AnthropicModel;
 pub use error_classification::{
     classify_http_error, classify_provider_error, classify_provider_error_value,
     is_retryable_http_status, is_retryable_provider_error, is_retryable_provider_error_value,
@@ -20,6 +22,7 @@ pub use error_classification::{
 pub use openai_compatible::OpenAICompatibleModel;
 
 pub const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+pub const ANTHROPIC_DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 
 /// Configuration for a single provider.
 #[derive(Debug, Clone, Default)]
@@ -32,7 +35,7 @@ pub struct ProviderConfig {
 }
 
 /// Currently supported provider IDs.
-pub const SUPPORTED_PROVIDERS: &[&str] = &["openai-compatible", "openai"];
+pub const SUPPORTED_PROVIDERS: &[&str] = &["openai-compatible", "openai", "anthropic"];
 
 /// Build an `AgentModel` from a provider configuration.
 pub fn create_model(config: ProviderConfig) -> Result<Arc<dyn AgentModel>, AgentError> {
@@ -41,6 +44,18 @@ pub fn create_model(config: ProviderConfig) -> Result<Arc<dyn AgentModel>, Agent
         return Err(AgentError::InvalidConfig("modelId is required".into()));
     }
     match config.provider_id.trim() {
+        "anthropic" => {
+            let base_url = config
+                .base_url
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or_else(|| ANTHROPIC_DEFAULT_BASE_URL.to_string());
+            Ok(Arc::new(AnthropicModel::new(
+                base_url,
+                model_id,
+                config.api_key,
+                config.headers,
+            )?))
+        }
         "openai-compatible" => {
             let base_url = config
                 .base_url

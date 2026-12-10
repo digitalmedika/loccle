@@ -73,6 +73,18 @@ impl OpenAICompatibleModel {
 
 impl AgentModel for OpenAICompatibleModel {
     fn stream(&self, request: AgentModelRequest) -> BoxStream<'static, AgentModelEvent> {
+        if let Some(tool) = request.active_model_tools().next() {
+            let event = error_finish_full(
+                format!(
+                    "OpenAI Chat Completions does not support model tool '{}'",
+                    tool.name()
+                ),
+                ProviderErrorClass::Unknown,
+                None,
+                Some(false),
+            );
+            return futures::stream::iter([event]).boxed();
+        }
         let body = self.build_body(&request);
         let req = self
             .client
@@ -517,6 +529,7 @@ mod tests {
             system_prompt: None,
             tools: vec![],
             options: Map::new(),
+            model_tools: vec![],
             messages: vec![
                 read,
                 reply("b", "other", json!("ok")),
@@ -551,6 +564,7 @@ mod tests {
             system_prompt: None,
             tools: vec![],
             options: Map::new(),
+            model_tools: vec![],
             messages: vec![ask_reply],
         };
         let body = build_chat_completions_body("vision", &request);
@@ -606,6 +620,7 @@ mod tests {
                 json!({ "type": "object" }),
             )],
             options,
+            model_tools: vec![],
         };
 
         let body = build_chat_completions_body("m1", &request);

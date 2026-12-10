@@ -34,8 +34,8 @@ use crate::types::{
     AgentEvent, AgentMessage, AgentMessagePart, AgentMessageRole, AgentModel, AgentModelEvent,
     AgentModelFinishReason, AgentModelRequest, AgentRunInput, AgentRunResult, AgentRunStatus,
     AgentRuntimeStateSnapshot, AgentToolCallPart, AgentToolDefinition, AgentToolResult,
-    AgentToolResultPart, AgentUsage, CompletionPolicy, ModelInfoRef, ProviderErrorClass,
-    ToolExecutionMode, create_uid, now_millis,
+    AgentToolResultPart, AgentUsage, CompletionPolicy, MODEL_TOOL_ACTIVITIES, ModelInfoRef,
+    ModelTool, ProviderErrorClass, ToolExecutionMode, create_uid, now_millis,
 };
 
 // =============================================================================
@@ -99,6 +99,8 @@ pub struct AgentConfig {
     pub system_prompt: Option<String>,
     /// Extra options merged into the model request body (e.g. `temperature`, `max_tokens`).
     pub model_options: Map<String, Value>,
+    /// Opt-in provider tools. These run at the provider without local approval.
+    pub model_tools: Vec<ModelTool>,
     /// Tools available for the model to call.
     pub tools: Vec<Arc<dyn AgentTool>>,
     /// Lifecycle hooks observing or controlling the runtime loop.
@@ -326,6 +328,7 @@ pub struct Agent {
     conversation_id: Option<String>,
     system_prompt: Option<String>,
     model_options: Map<String, Value>,
+    model_tools: Vec<ModelTool>,
     tools: ToolRegistry,
     hooks: HookBag,
     pending_plugins: Vec<Arc<dyn AgentRuntimePlugin>>,
@@ -401,6 +404,7 @@ impl Agent {
             conversation_id,
             system_prompt: config.system_prompt,
             model_options: config.model_options,
+            model_tools: config.model_tools,
             tools,
             hooks,
             pending_plugins: config.plugins,
@@ -686,6 +690,7 @@ impl Agent {
 
         self.flush_pending_hook_contexts().await;
 
+        let mut consecutive_pauses = 0;
         while self
             .max_iterations
             .is_none_or(|max| self.state.iteration < max)
@@ -713,7 +718,22 @@ impl Agent {
                 .generate_assistant_message_with_provider_retry(token)
                 .await?;
 
-            if interrupted && message.content.is_empty() {
+            if finish_reason == AgentModelFinishReason::PauseTurn {
+                consecutive_pauses += 1;
+                if consecutive_pauses > 5 {
+                    return Err(Stop::Failed(
+                        "Provider exceeded the pause_turn continuation limit".into(),
+                    ));
+                }
+            } else {
+                consecutive_pauses = 0;
+            }
+
+            let has_model_tool_activity = message
+                .metadata
+                .as_ref()
+                .is_some_and(|meta| meta.contains_key(MODEL_TOOL_ACTIVITIES));
+            if interrupted && message.content.is_empty() && !has_model_tool_activity {
                 self.emit_with(|snapshot| AgentEvent::TurnFinished {
                     iteration,
                     tool_call_count: 0,
@@ -726,7 +746,10 @@ impl Agent {
             if finish_reason == AgentModelFinishReason::Aborted {
                 return Err(Stop::Aborted);
             }
-            if message.content.is_empty() {
+            if message.content.is_empty()
+                && finish_reason != AgentModelFinishReason::PauseTurn
+                && !(finish_reason == AgentModelFinishReason::Stop && has_model_tool_activity)
+            {
                 match finish_reason {
                     AgentModelFinishReason::Error => {
                         return Err(Stop::Failed(self.last_error_or("Model stream failed")));
@@ -785,6 +808,9 @@ impl Agent {
                     snapshot,
                 })
                 .await;
+                if finish_reason == AgentModelFinishReason::PauseTurn {
+                    continue;
+                }
 
                 let reminders = self.completion_reminder_messages();
                 if !reminders.is_empty() {
@@ -966,6 +992,11 @@ impl Agent {
             .content
             .iter()
             .any(|part| !matches!(part, AgentMessagePart::Reasoning { .. }))
+            || turn
+                .message
+                .metadata
+                .as_ref()
+                .is_some_and(|meta| meta.contains_key(MODEL_TOOL_ACTIVITIES))
         {
             return false;
         }
@@ -1229,6 +1260,7 @@ impl Agent {
             system_prompt: self.system_prompt.clone(),
             messages: self.state.messages.clone(),
             tools: self.tools.definitions(self.cwd.as_deref()),
+            model_tools: self.model_tools.clone(),
             options: self.model_options.clone(),
         };
 
@@ -1341,6 +1373,8 @@ impl Agent {
         let mut surfaced_request_id: Option<String> = None;
         let mut last_tool_delta_at: Option<Instant> = None;
         let mut interrupted = false;
+        let mut model_tool_activities: Vec<Value> = Vec::new();
+        let mut provider_metadata = Map::new();
 
         loop {
             if steer_token.is_cancelled() {
@@ -1406,6 +1440,51 @@ impl Agent {
                         .await;
                     }
                 }
+                AgentModelEvent::ModelToolCall { mut call } => {
+                    model_tool_activities.push(json!({
+                        "toolCallId": call.tool_call_id, "toolName": call.tool_name,
+                        "execution": "provider", "input": call.input,
+                    }));
+                    call.metadata =
+                        merge_tool_metadata(call.metadata, Some(json!({"execution": "provider"})));
+                    self.emit_with(|snapshot| AgentEvent::ToolStarted {
+                        iteration,
+                        tool_call: call,
+                        snapshot,
+                    })
+                    .await;
+                }
+                AgentModelEvent::ModelToolResult { result } => {
+                    let activity = model_tool_activities
+                        .iter()
+                        .position(|activity| {
+                            activity["toolCallId"] == result.tool_call_id
+                                && activity["toolName"] == result.tool_name
+                        })
+                        .unwrap_or_else(|| {
+                            // A paused or mixed server/client turn can return its result on the next call.
+                            model_tool_activities.push(json!({ "toolCallId": result.tool_call_id,
+                            "toolName": result.tool_name, "execution": "provider" }));
+                            model_tool_activities.len() - 1
+                        });
+                    let activity = &mut model_tool_activities[activity];
+                    activity["output"] = result.output.clone();
+                    activity["isError"] = json!(result.is_error.unwrap_or(false));
+                    let tool_call = AgentToolCallPart {
+                        tool_call_id: result.tool_call_id.clone(),
+                        tool_name: result.tool_name.clone(),
+                        input: activity["input"].clone(),
+                        metadata: Some(json!({"execution": "provider"})),
+                    };
+                    self.emit_with(|snapshot| AgentEvent::ToolFinished {
+                        iteration,
+                        tool_call,
+                        message: AgentMessage::tool_result(result),
+                        snapshot,
+                    })
+                    .await;
+                }
+                AgentModelEvent::MessageMetadata { metadata } => provider_metadata.extend(metadata),
                 AgentModelEvent::Usage { usage } => {
                     if usage.input_tokens > 0 {
                         self.state.last_request_input_tokens = usage.input_tokens;
@@ -1447,7 +1526,16 @@ impl Agent {
             finish_reason = AgentModelFinishReason::Stop;
         }
 
-        let (parts, metadata) = assembler.finish_with_interrupted(interrupted);
+        let (parts, mut metadata) = assembler.finish_with_interrupted(interrupted);
+        if !interrupted && finish_reason != AgentModelFinishReason::Error {
+            metadata.extend(provider_metadata);
+        }
+        if !model_tool_activities.is_empty() {
+            metadata.insert(
+                MODEL_TOOL_ACTIVITIES.into(),
+                Value::Array(model_tool_activities),
+            );
+        }
         let mut message = AgentMessage::with_metadata(AgentMessageRole::Assistant, parts, metadata);
         message.metrics = self.state.usage.delta_since(&usage_before);
         message.model_info = self.message_model_info.clone();
