@@ -131,6 +131,38 @@ mod basic;
 mod command_capture;
 mod run_commands;
 pub use run_commands::run_commands_tool;
+pub mod mcp;
+pub use mcp::{
+    AgentPluginMcpEnvValue, AgentPluginMcpServer, CreateMcpAppsRuntimeOptions,
+    CreateMcpToolsOptions, DEFAULT_HTTP_MCP_CONNECT_TIMEOUT_MS, DEFAULT_MCP_CONNECT_TIMEOUT_MS,
+    DEFAULT_MCP_SETTINGS_FILE_NAME, DEFAULT_MCP_TIMEOUT_SECONDS, DEFAULT_MCP_TOOLS_CACHE_TTL_MS,
+    DefaultMcpServerClientFactoryOptions, InMemoryMcpManager, LoadMcpToolsOptions,
+    LoadedMcpRuntime, MAX_MCP_TIMEOUT_SECONDS, MCP_APP_MIME_TYPE, MCP_APP_RESOURCE_URI_SCHEME,
+    MCP_APPS_EXTENSION_ID, MIN_MCP_TIMEOUT_SECONDS, McpAppResourceReadRequest, McpAppToolBinding,
+    McpAppToolCallRequest, McpAppToolMeta, McpAppToolVisibility, McpAppsRuntime,
+    McpClientResourceReadRequest, McpClientToolCallRequest, McpConnectionStatus, McpError,
+    McpManager, McpManagerOptions, McpResourceContents, McpResourceReadRequest,
+    McpResourceReadResult, McpServerClient, McpServerClientFactory, McpServerOAuthClientConfig,
+    McpServerOAuthState, McpServerOAuthStatus, McpServerRegistration, McpServerSnapshot,
+    McpServerTransportConfig, McpSseTransportConfig, McpStdioTransportConfig,
+    McpStreamableHttpTransportConfig, McpToolAnnotations, McpToolCallRequest, McpToolCallResult,
+    McpToolDescriptor, McpToolEnabledCheck, McpToolNameTransform, McpToolProvider,
+    PluginMcpServerResolution, SseMcpClient, StdioMcpClient, StreamableHttpMcpClient,
+    clamp_mcp_timeout_seconds, create_default_mcp_server_client_factory,
+    create_disabled_mcp_tool_policies, create_disabled_mcp_tool_policy,
+    create_mcp_apps_client_capabilities, create_mcp_apps_runtime, create_mcp_tools,
+    create_mcp_tools_from_descriptors, default_mcp_tool_name_transform,
+    format_mcp_timeout_error_message, get_mcp_app_tool_meta, get_mcp_server_oauth_status,
+    has_mcp_settings_file, is_mcp_app_resource_uri, is_mcp_timeout_configured,
+    is_mcp_tool_visible_to_app, is_mcp_tool_visible_to_model, list_mcp_server_oauth_statuses,
+    load_mcp_settings_file, load_mcp_tools, load_mcp_tools_from_settings_file, mcp_plugin,
+    normalize_mcp_tool_annotations, normalize_plugin_mcp_server_registration,
+    parse_mcp_server_registration, register_mcp_servers_from_settings_file,
+    resolve_mcp_remote_proxy_transport, resolve_mcp_request_timeout,
+    resolve_mcp_request_timeout_ms, resolve_mcp_server_registration,
+    resolve_mcp_server_registrations, resolve_mcp_timeout_seconds, resolve_native_mcp_transport,
+    resolve_plugin_mcp_server_registrations, set_mcp_server_disabled, sync_mcp_client_factory,
+};
 mod merge;
 mod read_file;
 mod read_image;

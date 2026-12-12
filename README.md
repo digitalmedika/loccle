@@ -18,6 +18,7 @@ Loccle is an SDK, not an application: you supply the model provider, the tools, 
 - **Stateful core** — session store with atomic writes, managed sessions, message history with BM25-style search, per-turn checkpoints (git refs), crash recovery via PID reconciliation.
 - **Compaction** — basic and agentic strategies, persisted sidecar, auto-compaction aware of input budget and tool schemas.
 - **Opt-in host tools** — `read_files` (text + images), `search_codebase`, `run_commands`, `apply_patch`, `editor`, `fetch_web_content`, `skills`, `ask_question`, `submit_and_exit`.
+- **MCP (Model Context Protocol)** — native `stdio` (newline + `Content-Length` fallback), `streamableHttp` (JSON + SSE + `Mcp-Session-Id`), and legacy `sse` clients, `InMemoryMcpManager`, `mcp_settings.json` loader (including `npx mcp-remote` native upgrade), `create_mcp_tools`, `mcp_plugin`, and MCP Apps visibility/runtime.
 
 ## Install
 
@@ -287,6 +288,7 @@ cargo run --example simple
 cargo run --example tools
 cargo run --example hooks_and_plugins
 cargo run --example robustness_and_steering
+MCP_SETTINGS_PATH=./mcp_settings.json cargo run --example mcp
 ```
 
 ## Architecture
@@ -303,16 +305,16 @@ runtime or `core`. No lower layer depends on `core`.
 | `loccle::agent` | In-memory loop: iterations, events, tool execution, retry, steering |
 | `loccle::hooks` | Hook stages, plugins, tool policy/approval, `prepare_turn`, steering handlers |
 | `loccle::tool` | `AgentTool` trait, typed builders, schema/argument normalization |
-| `loccle::core` | Stateful layer: sessions, persistence, history, checkpoints, compaction, host tools |
+| `loccle::core` | Stateful layer: sessions, persistence, history, checkpoints, compaction, host tools, MCP |
 
 The crate remains a single package. The `core` feature is the first packaging
 boundary; a Cargo workspace split is deferred.
 
 ## Not implemented yet
 
-- Native providers: Gemini, OpenAI Responses, OpenRouter, Ollama.
+- Native providers: OpenRouter, Ollama.
 - Model catalog (`ModelInfo`: context window, pricing, capabilities) and cost accounting.
-- Sub-agents / spawn, MCP.
+- Sub-agents / spawn.
 
 ## Testing
 
@@ -321,6 +323,7 @@ cargo test
 cargo test --test openai_compatible_http
 cargo test --test anthropic_http
 cargo test --test native_providers_http
+cargo test --test mcp_integration
 cargo test --no-default-features
 cargo test --all-features
 ```

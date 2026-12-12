@@ -149,7 +149,25 @@ Sebelumnya hanya ada `Agent::messages`/`restore`, simpan–muat transcript manua
 - [x] `persisted_compaction` menyimpan proyeksi di sidecar lokal untuk digunakan kembali
       lintas request dan saat sesi dipulihkan. Fixture sesi Cline menguji pemulihan prefix
       dan penyambungan pesan baru tanpa mengubah transcript asli. Format sidecar khusus SDK ini.
-- Sub-agent / spawn, MCP.
+- [x] MCP (`core::mcp`, mengacu pada `@cline/shared/src/mcp.ts` & `@cline/core/src/extensions/mcp/*`):
+      - Kontrak timeout (`DEFAULT_MCP_TIMEOUT_SECONDS = 60`, clamp `[1, 3600]`, connect budget `10s`),
+        normalisasi nama tool (`{server}__{tool}`, sanitasi karakter & batas 64 karakter + sufiks hash SHA-1),
+        normalisasi `McpToolAnnotations`, dan filter visibilitas MCP Apps (`ui://`, `McpAppsRuntime`).
+      - `InMemoryMcpManager` (lock per server, cache `tools/list` TTL 5s, deteksi perubahan transport/timeout,
+        pembacaan resource paralel saat `call_tool` berjalan, dan `dispose()` agregat).
+      - Wrapper `create_mcp_tools` (`ToolResultPolicy::CacheOversized`), `create_disabled_mcp_tool_policies`,
+        `load_mcp_tools` / `load_mcp_tools_from_settings_file` (isolasi error per server paralel), dan `mcp_plugin`.
+      - Loader `mcp_settings.json` (format nested, legacy stdio, legacy URL/`http`→`streamableHttp`,
+        upgrade otomatis `npx mcp-remote <url>` ke Streamable HTTP native, toggle `disabled` atomik,
+        toleransi sibling cacat pada `resolve_mcp_server_registration`, dan normalisasi server plugin).
+      - Klien transport native tanpa dependensi SDK MCP eksternal: `StdioMcpClient` (newline JSON-RPC 2.0
+        dengan fallback framing `Content-Length` dan eskalasi shutdown stdin → SIGTERM → SIGKILL),
+        `StreamableHttpMcpClient` (JSON + SSE, `Mcp-Session-Id`, `MCP-Protocol-Version`, proteksi header lintas-origin
+        saat redirect, dan deteksi HTTP 401/403), serta `SseMcpClient` (`event: endpoint` + `event: message`).
+      - Penyimpangan disengaja: alur OAuth browser interaktif (`authorizeMcpServerOAuth` / server callback lokal)
+        dan handler RPC Hub Cline tidak disertakan di lapisan SDK; token OAuth tersimpan di settings tetap
+        didukung sebagai header Bearer dan statusnya dapat dibaca via `get_mcp_server_oauth_status`.
+- Sub-agent / spawn.
 
 ### Tahap 7 — Packaging — sedang dikerjakan
 - [x] Tegaskan batas `core` terhadap runtime: feature `core` aktif secara default;
