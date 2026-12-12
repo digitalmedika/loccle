@@ -167,7 +167,13 @@ Sebelumnya hanya ada `Agent::messages`/`restore`, simpan–muat transcript manua
       - Penyimpangan disengaja: alur OAuth browser interaktif (`authorizeMcpServerOAuth` / server callback lokal)
         dan handler RPC Hub Cline tidak disertakan di lapisan SDK; token OAuth tersimpan di settings tetap
         didukung sebagai header Bearer dan statusnya dapat dibaca via `get_mcp_server_oauth_status`.
-- Sub-agent / spawn.
+- [x] Delegasi satu kali lewat `core::spawn_agent_tool`, mengikuti `team/spawn-agent-tool.ts` Cline:
+      input `systemPrompt`/`task`, percakapan terpisah dengan identitas parent, panggilan paralel
+      yang ditunggu, deadline default 300 detik, tanpa retry, dan hasil teks/iterasi/alasan selesai/usage.
+      Host memilih konfigurasi child per panggilan, termasuk tools, hooks, policy dan approval;
+      tools dan riwayat parent tidak diwariskan otomatis. Pembatalan parent menghentikan child.
+      Observer lifecycle/event tersedia; `SessionStore` opsional menyimpan transkrip dan status child
+      terpisah dengan `metadata.subagent`. Tidak mencakup teammate, antrean tugas, atau Hub Cline.
 
 ### Tahap 7 — Packaging — sedang dikerjakan
 - [x] Tegaskan batas `core` terhadap runtime: feature `core` aktif secara default;

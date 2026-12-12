@@ -156,6 +156,7 @@ impl SessionStore {
             "terminal_marker_at",
             "terminal_marker_pid",
             "terminal_marker_source",
+            "subagent",
             "usage",
             "totalCost",
         ] {

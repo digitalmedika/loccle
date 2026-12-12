@@ -17,7 +17,7 @@ Loccle is an SDK, not an application: you supply the model provider, the tools, 
 - **Robustness** — retry with cancellable backoff, provider error classification, context-window and max-tokens recovery, live user steering.
 - **Stateful core** — session store with atomic writes, managed sessions, message history with BM25-style search, per-turn checkpoints (git refs), crash recovery via PID reconciliation.
 - **Compaction** — basic and agentic strategies, persisted sidecar, auto-compaction aware of input budget and tool schemas.
-- **Opt-in host tools** — `read_files` (text + images), `search_codebase`, `run_commands`, `apply_patch`, `editor`, `fetch_web_content`, `skills`, `ask_question`, `submit_and_exit`.
+- **Opt-in host tools** — `read_files` (text + images), `search_codebase`, `run_commands`, `apply_patch`, `editor`, `fetch_web_content`, `skills`, `ask_question`, `submit_and_exit`, `spawn_agent`.
 - **MCP (Model Context Protocol)** — native `stdio` (newline + `Content-Length` fallback), `streamableHttp` (JSON + SSE + `Mcp-Session-Id`), and legacy `sse` clients, `InMemoryMcpManager`, `mcp_settings.json` loader (including `npx mcp-remote` native upgrade), `create_mcp_tools`, `mcp_plugin`, and MCP Apps visibility/runtime.
 
 ## Install
@@ -261,6 +261,44 @@ Session records are file-backed by default. With the `sqlite` feature, use
 to keep session records in SQLite while transcripts and sidecars remain files. Pass
 `SessionManifestStore::from_store(&store)` to checkpoint options so they use the
 same backend. Selecting an adapter does not migrate existing file manifests.
+
+## Sub-agent delegation
+
+Register `spawn_agent` on the parent to delegate focused tasks, as in Cline. Calls
+in the same parallel batch can overlap, but the parent waits for their results.
+The host explicitly selects the child model, tools, and approval policy; the child
+does not inherit the parent's messages or tools. Parent cancellation stops the child.
+
+```rust
+# #[cfg(feature = "core")]
+# fn main() {
+use loccle::{AgentConfig, core::{SpawnAgentOptions, read_files_tool, spawn_agent_tool}};
+
+let model_config = AgentConfig {
+    provider_id: "openai".into(),
+    model_id: "gpt-4o-mini".into(),
+    api_key: std::env::var("OPENAI_API_KEY").ok(),
+    ..Default::default()
+};
+let child = AgentConfig {
+    tools: vec![read_files_tool().arced()],
+    max_iterations: Some(8),
+    ..model_config.clone()
+};
+let parent = AgentConfig {
+    tools: vec![spawn_agent_tool(SpawnAgentOptions::new(child)).arced()],
+    ..model_config
+};
+# }
+# #[cfg(not(feature = "core"))]
+# fn main() {}
+```
+
+Use `SpawnAgentOptions::with_config_provider` to select settings per call, or set
+`session_store` to persist each child's transcript and terminal status under its
+conversation ID. `on_sub_agent_start` exposes that ID. Without a store the child
+is ephemeral. Child token usage is returned in the tool result, not added to the
+parent's usage.
 
 ## Hooks and policies
 

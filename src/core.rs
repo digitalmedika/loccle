@@ -176,6 +176,12 @@ pub use skills::{
     parse_skill_config_from_markdown, resolve_skills_search_paths, skills_tool,
     skills_tool_for_workspace, skills_tool_with_options, strip_skill_roots,
 };
+mod spawn_agent;
+pub use spawn_agent::{
+    DEFAULT_SPAWN_AGENT_TIMEOUT, SpawnAgentConfigProvider, SpawnAgentFinishReason, SpawnAgentInput,
+    SpawnAgentOptions, SpawnAgentOutput, SpawnAgentUsage, SubAgentEndContext, SubAgentEndObserver,
+    SubAgentStartContext, SubAgentStartObserver, spawn_agent_tool,
+};
 mod submit_and_exit;
 pub use submit_and_exit::{
     SUBMIT_AND_EXIT_DESCRIPTION, SubmitAndExitOptions, SubmitInput, VerifySubmitExecutor,
