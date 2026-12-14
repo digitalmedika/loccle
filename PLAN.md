@@ -10,7 +10,7 @@ Loccle adalah AI Agent SDK berbasis Rust yang mencontoh harness SDK Cline
 | `@cline/shared`     | `loccle::types`     | Kontrak tipe: `AgentMessage`, part, usage, event, model contract  |
 | `@cline/llms`       | `loccle::llms`      | Provider/gateway, pembuatan `AgentModel` dari `providerId`        |
 | `@cline/agents`     | `loccle::{agent, hooks, tool}` | Runtime in-memory: iterasi, event, tools, dan hooks |
-| `@cline/core`       | `loccle::core` (*)  | Stateful: session, storage, default tools, compaction             |
+| `@cline/core`       | `loccle::core` (*)  | Stateful: session, storage, default tools, compaction, automation |
 
 (*) sedang dikembangkan. Untuk sementara semua modul ada di satu crate; nanti bisa
 dipecah menjadi cargo workspace (`loccle-shared`, `-llms`, `-agents`, `-core`)
@@ -174,6 +174,116 @@ Sebelumnya hanya ada `Agent::messages`/`restore`, simpan–muat transcript manua
       tools dan riwayat parent tidak diwariskan otomatis. Pembatalan parent menghentikan child.
       Observer lifecycle/event tersedia; `SessionStore` opsional menyimpan transkrip dan status child
       terpisah dengan `metadata.subagent`. Tidak mencakup teammate, antrean tugas, atau Hub Cline.
+
+**Automation & Scheduler (`core::automation`, mengacu pada `ClineCore.ts`, `cline-core/automation.ts`, `@cline/shared/src/{automation,cron}/*`, dan `@cline/core/src/cron/*`):**
+- [x] Kontrak tipe & parser spec Markdown (`cron_spec`):
+      - Tiga `AutomationTriggerKind` yang diinferensi dari path relatif di dalam direktori cron specs
+        (default global `$CLINE_DIR/cron` atau `~/.cline/cron` untuk scope `global`/`user`,
+        `<workspace>/.cline/cron` untuk scope `workspace`, atau override eksplisit `cron_specs_dir`):
+        `one_off` (`*.md`), `schedule` (`*.cron.md`), dan `event` (`events/*.event.md`).
+      - Status & sumber run mengikuti Cline: `AutomationRunStatus` (`queued`, `running`, `done`,
+        `failed`, `cancelled`), `AutomationRunTriggerKind` (`one_off`, `schedule`, `event`, `manual`,
+        `retry`), dan kontrak `AutomationEventEnvelope`.
+      - Parser frontmatter YAML + body Markdown (`parse_cron_spec_file`) yang tidak pernah gagal fatal
+        untuk satu file rusak (strip UTF-8 BOM, normalisasi CRLF, menghasilkan `parse_status = "invalid"`
+        beserta `parse_error` agar tercatat durable di store): validasi field eksklusif per trigger
+        (`schedule`/`timezone` hanya di `schedule`; `event`/`filters`/`debounceSeconds`/
+        `dedupeWindowSeconds`/`cooldownSeconds`/`maxParallel` hanya di `event`), resolusi `external_id`
+        (frontmatter `id` atau fallback path relatif POSIX), fallback `prompt` dari body Markdown,
+        validasi daftar `tools` & `extensions` (`rules`, `skills`, `plugins`), `mode` (`act` | `plan` | `yolo`),
+        `model_selection` (`provider_id`, `model_id`), `system_prompt`, `max_iterations`,
+        `timeout_seconds`, `notes_directory`, `tags`, `enabled` (default `true`), `metadata`, serta
+        `content_hash` SHA-256 kanonik.
+- [x] Evaluator jadwal cron & timezone (`scheduler`, acuan: `cron/schedule/scheduler.ts`):
+      - Parser dan validator ekspresi cron 5-field (`minute hour day-of-month month day-of-week` dengan
+        `*`, daftar `,`, rentang `-`, step `/`, nama bulan `jan`–`dec`, serta nama hari `sun`–`sat`).
+      - Perhitungan waktu eksekusi berikutnya (`get_next_cron_time`, `validate_cron_pattern`,
+        `validate_cron_schedule`, `validate_timezone`) dengan dukungan IANA timezone (fallback zona waktu
+        lokal sistem bila `timezone` kosong, aman terhadap transisi DST).
+- [x] Penyimpanan operasional durable (`CronStore`: `cron_specs`, `cron_runs`, `cron_event_log`,
+      acuan: `cron/store/cron-schema.ts` & `sqlite-cron-store.ts`):
+      - Mengikuti pola `SessionPersistenceAdapter` Loccle: backend file/JSON atomik default pada feature
+        `core`, serta `SqliteCronStore` pada feature `sqlite` (mode WAL, `busy_timeout = 5000`,
+        `foreign_keys = ON`, transaksi `BEGIN IMMEDIATE`) untuk koordinasi klaim lintas proses.
+      - Invarian antrean & konkurensi: unik satu run `one_off` per `(spec_id, spec_revision)` (revisi naik
+        otomatis saat `content_hash` berubah), nomor urut run stabil (`get_run_ordinal` 1-based mencakup
+        run `cancelled`/`failed`), klaim run jatuh tempo secara atomik (`claim_due_runs`) berbasis lease
+        (`claim_token`, `claim_started_at`, `claim_until_at`), heartbeat `renew_claim`, reklamasi run
+        `running` yang lease-nya kedaluwarsa, pembatasan `global_max_concurrency` (default `10`) dan
+        `max_parallel` per spec (default `1`), serta pembatalan jadwal lama yang terlewati
+        (`cancel_superseded_schedule_runs`).
+- [x] Reconciler disk, filesystem watcher, dan materializer antrean (`CronReconciler`, `CronWatcher`,
+      `CronMaterializer`, acuan: `cron/specs/*` & `cron/runner/cron-materializer.ts`):
+      - `CronReconciler`: memindai direktori cron specs saat startup dan on-demand (`reconcile_all` /
+        `reconcile_file`, mengabaikan subdirektori `reports/`), menghitung atau mereset `next_run_at`
+        saat spec jadwal baru aktif atau ekspresi/`timezone` berubah, serta menandai spec yang filenya
+        dihapus sebagai `removed = true` dan membatalkan run `queued` miliknya (tanpa menghapus jadwal
+        terkelola non-file).
+      - `CronWatcher`: memantau perubahan file `*.md` secara rekursif (mengabaikan `reports/`) dengan
+        debounce per path (default `250ms`), memicu rekonsiliasi inkremental diikuti materialisasi antrean.
+      - `CronMaterializer`: memisahkan pembuatan baris `queued` dari eksekusi runner — tepat satu run
+        per revisi `one_off`, serta kebijakan *"one overdue catch-up on startup, then advance"* untuk
+        `schedule` (bila `next_run_at <= now`, antrekan satu run catch-up lalu majukan `next_run_at` ke
+        slot masa depan berikutnya setelah `now`).
+- [x] Durable event ingress (`CronEventIngress`, acuan: `cron/events/cron-event-ingress.ts`):
+      - `ingest_event(AutomationEventEnvelope)` memvalidasi, menormalisasi (`dedupe_key` fallback
+        `"{event_type}:{source}:{subject|event_id}"`), menyimpan ke `cron_event_log`, dan mematerialisasi
+        run `event` secara atomik (deteksi `duplicate_event` berdasarkan `event_id`).
+      - Pencocokan `filters` mendukung resolusi dot-path pada `attributes`, `payload`, dan field envelope
+        (pencocokan nilai skalar, array `any`, dan nested object → alasan supresi `filter_mismatch`).
+      - Pengendalian laju per spec: `debounce_seconds` (menggeser `scheduled_for` dan memperbarui
+        `trigger_event_id` pada run `queued` yang masih tertunda untuk `dedupe_key` sama),
+        `dedupe_window_seconds` (`dedupe_window`), dan `cooldown_seconds` (`cooldown`), memperbarui
+        `processing_status` (`unmatched` | `queued` | `suppressed` | `failed`) serta mengembalikan
+        `AutomationEventIngressResult` (`event`, `duplicate`, `matched_spec_ids`, `queued_runs`,
+        `suppressions`).
+- [x] Runner eksekusi headless & penulisan laporan Markdown (`CronRunner`, `CronReportWriter`,
+      acuan: `cron/runner/cron-runner.ts` & `cron/reports/cron-report-writer.ts`):
+      - `CronRunner`: loop polling non-blocking berbasis `tokio` (default `15s`, min `2s`; lease klaim
+        default `90s`, min `5s`) yang memperbarui lease klaim aktif (`renew_claim`) terlebih dahulu pada
+        setiap tick sebelum mencari pekerjaan kedaluwarsa (mencegah klaim ganda seusai *system sleep*),
+        dan meng-abort run lokal bila lease hilang atau `stop()`/`dispose()` dipanggil.
+      - Eksekusi sesi headless terisolasi di atas `ManagedSession` / handler runtime host: menyematkan
+        metadata provenans sesi (`scheduleId`, `scheduleName`, `scheduleExecutionId`,
+        `scheduleRunNumber`, dan `sessionHistoryOrigin: { mode: "automation", trigger }`), menyusun
+        `ToolPolicy` headless (`auto_approve = true`, pembatasan daftar `spec.tools`, selalu menonaktifkan
+        `ask_question`, mengaktifkan `submit_and_exit` pada mode `yolo`), menyuntikkan bagian
+        `# Notes Directory` ke system prompt bila `notes_directory` disetel, serta menegakkan
+        `timeout_seconds` dan `max_iterations`.
+      - `CronReportWriter`: menulis laporan Markdown turunan per run selesai/gagal ke
+        `<cron_specs_dir>/reports/<run_id>.md` (frontmatter YAML metadata run/spec/model/session/event +
+        ringkasan durasi, usage token/biaya, panggilan tool, output akhir atau konteks error) dan
+        menyimpan `report_path` di `cron_runs`.
+- [x] Layanan jadwal programatik & host tool opt-in `scheduled_task` (`ScheduleService`,
+      `scheduled_task_tool`, acuan: `cron/service/schedule-service.ts` & `schedule-tool.ts`):
+      - CRUD jadwal programatik di atas `CronStore` yang sama menggunakan sumber terkelola non-file
+        (path virtual yang tidak ditandai `removed` oleh reconciler disk), mendukung jadwal sekali jalan
+        (`run_at`) maupun berulang (`cron_pattern` + `timezone`).
+      - Host tool opt-in `scheduled_task_tool` untuk operasi `create`, `update`, `list`, `get`, `pause`,
+        `resume`, `delete`, dan `run_now`, tanpa retry saat gagal dan menyuntikkan
+        `<hook_context source="ToolSuccess">` saat berhasil.
+- [x] Orkestrator `CronService` & façade tingkat atas `LoccleCore` (`automation` controller,
+      acuan: `cron/service/cron-service.ts`, `ClineCore.ts`, & `cline-core/automation.ts`):
+      - `CronService`: merangkai store, reconciler, watcher, event ingress, materializer, dan runner
+        (`start`, `stop`, `dispose`, `reconcile_now`, `ingest_event`, `list_events`, `get_event`,
+        `list_specs`, `get_spec`, `list_runs`, `get_run`, `list_active_runs`, `list_upcoming_runs`).
+      - Façade setara `ClineCore.create({ clientName: "scheduler", automation: true })` melalui
+        `LoccleCore::create(LoccleCoreOptions { client_name, automation, .. }).await` dengan controller
+        `core.automation()`: mendukung `AutomationConfig::Enabled` (`automation: true`) maupun
+        `AutomationConfig::Options(AutomationOptions { auto_start, cron_specs_dir, cron_scope,
+        workspace_root, db_path, poll_interval, claim_lease, global_max_concurrency, watcher_debounce,
+        .. })`, menjalankan `automation.start()` otomatis saat `create()` kecuali `auto_start == false`,
+        menyediakan seluruh operasi `ClineCoreAutomationApi` (`start`, `stop`, `reconcile_now`,
+        `ingest_event`, `list_events`, `get_event`, `list_specs`, `list_runs`), mengekspos handle
+        `ingest_event` ke konteks plugin/sesi (seperti `examples/plugins/automation-events.ts` Cline),
+        dan membersihkan watcher/runner saat `dispose()`.
+      - Penyimpangan disengaja: daemon/WebSocket RPC `@cline/hub` (`backendMode: "hub" | "remote"`) dan
+        telemetri Cline tidak disertakan di lapisan SDK (eksekusi berjalan in-process berbasis `tokio`);
+        skema penyimpanan `CronStore` adalah khusus SDK Loccle (tidak kompatibel biner dengan `cron.db`
+        Cline), sedangkan konvensi direktori `.cline/cron/`, format frontmatter file spec Markdown
+        (`*.md`, `*.cron.md`, `events/*.event.md`), serta laporan `reports/<run_id>.md` tetap kompatibel
+        dengan Cline.
+      - Contoh `examples/automation_scheduler.rs` serta unit & integration test lokal tanpa akses jaringan.
 
 ### Tahap 7 — Packaging — sedang dikerjakan
 - [x] Tegaskan batas `core` terhadap runtime: feature `core` aktif secara default;

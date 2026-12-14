@@ -113,6 +113,38 @@ fn now_millis() -> u64 {
         .as_millis() as u64
 }
 
+pub mod automation;
+pub use automation::{
+    ALLOWED_AUTOMATION_TOOL_NAMES, AgentConfigFactory, AutomationConfig, AutomationController,
+    AutomationError, AutomationEventEmitter, AutomationEventEnvelope, AutomationEventIngressResult,
+    AutomationEventProcessingStatus, AutomationOptions, AutomationResult, AutomationRunRequest,
+    AutomationRunStatus, AutomationRunTriggerKind, AutomationRunTurnResult,
+    AutomationRuntimeHandler, AutomationSpecParseStatus, AutomationTriggerKind, ClaimRunsOptions,
+    ClaimedCronRun, CronEventIngress, CronEventLogRecord, CronEventSuppression,
+    CronEventSuppressionReason, CronEventTx, CronMaterializer, CronReconciler, CronRunRecord,
+    CronRunReportData, CronRunReportToolCall, CronRunner, CronRunnerOptions, CronScope,
+    CronService, CronServiceOptions, CronSpec, CronSpecCommonFields, CronSpecExtensionKind,
+    CronSpecMode, CronSpecModelSelection, CronSpecParseResult, CronSpecRecord, CronSpecsLocation,
+    CronStore, CronWatcher, DEFAULT_CLAIM_LEASE_SECONDS, DEFAULT_GLOBAL_MAX_CONCURRENCY,
+    DEFAULT_POLL_INTERVAL_MS, DEFAULT_WATCHER_DEBOUNCE_MS, EnqueueRunInput,
+    EventLogProcessingUpdate, FileCronStore, InsertEventLogResult, ListEventLogsOptions,
+    ListRunsOptions, ListSchedulesOptions, ListSpecsOptions, LocalAutomationRuntimeHandler,
+    LoccleCore, LoccleCoreOptions, MANAGED_SCHEDULE_PATH_PREFIX, MANAGED_SCHEDULE_SOURCE,
+    MIN_CLAIM_LEASE_SECONDS, MIN_POLL_INTERVAL_MS, MaterializeScheduleRunResult,
+    MaterializeSummary, ONE_TIME_SCHEDULE_CRON_PATTERN, ONE_TIME_SCHEDULE_RUN_AT_METADATA_KEY,
+    ParsedCron, ReconcileChange, ReconcileSummary, SCHEDULED_TASK_SUCCESS_CONTEXT,
+    SCHEDULED_TASK_TOOL_NAME, SESSION_META_HISTORY_ORIGIN, SESSION_META_SCHEDULE_EXECUTION_ID,
+    SESSION_META_SCHEDULE_ID, SESSION_META_SCHEDULE_NAME, SESSION_META_SCHEDULE_RUN_NUMBER,
+    ScheduleCreateInput, ScheduleRecord, ScheduleService, ScheduleUpdateInput, ScheduledTaskTool,
+    UpsertSpecInput, UpsertSpecResult, automation_event_matches_filters, build_automation_prompt,
+    build_headless_tool_policies, build_notes_system_prompt_section, build_run_session_metadata,
+    compute_content_hash, get_next_cron_time, infer_trigger_kind_from_path, parse_cron,
+    parse_cron_spec_file, resolve_cron_events_dir, resolve_cron_reports_dir,
+    resolve_cron_specs_dir, scheduled_task_tool, split_frontmatter, validate_cron_pattern,
+    validate_cron_schedule, validate_timezone, write_cron_run_report,
+};
+#[cfg(feature = "sqlite")]
+pub use automation::SqliteCronStore;
 mod apply_patch;
 mod ask_question;
 pub use ask_question::{
