@@ -156,8 +156,9 @@ pub use ask_question::{
 mod edit_fs;
 mod editor;
 mod patch_parser;
-pub use apply_patch::apply_patch_tool;
-pub use editor::editor_tool;
+pub use apply_patch::{apply_patch_tool, apply_patch_tool_with_options};
+pub use edit_fs::{FsToolOptions, PathScope};
+pub use editor::{editor_tool, editor_tool_with_options};
 mod agentic;
 mod basic;
 mod command_capture;
@@ -270,7 +271,7 @@ pub use sqlite_session_persistence::SqliteSessionPersistence;
 mod session_fixture_tests;
 pub use agentic::agentic_compaction;
 pub use basic::{auto_basic_compaction, basic_compaction};
-pub use read_file::read_files_tool;
+pub use read_file::{read_files_tool, read_files_tool_with_options};
 pub use session::persisted_compaction;
 
 /// Alternative, non-Cline policy. Build an opt-in request projection for `AgentConfig::prepare_turn`.

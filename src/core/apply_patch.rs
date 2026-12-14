@@ -1,5 +1,5 @@
-//! Preflight all hunks against the workspace before applying ordered changes.
-use super::edit_fs::{read_text, resolve, write_text};
+//! Preflight all hunks against the filesystem before applying ordered changes.
+use super::edit_fs::{FsToolOptions, PathScope, read_text, resolve_with_options, write_text};
 use super::patch_parser::{PatchAction, apply_hunks, parse_patch};
 use crate::{FunctionTool, ToolError, ToolExecutionMode, create_tool};
 use serde::Deserialize;
@@ -18,26 +18,46 @@ enum Input {
     Text(String),
 }
 
-/// Create the opt-in workspace patch tool. Hunk errors cause no writes;
-/// an I/O failure during commit may leave earlier changes in place.
+/// Create the opt-in workspace patch tool restricted to `ctx.cwd`.
+/// Hunk errors cause no writes; an I/O failure during commit may leave earlier changes in place.
 pub fn apply_patch_tool() -> FunctionTool {
-    let description = "Apply a freeform patch between *** Begin Patch and *** End Patch. Use *** Add File:, *** Delete File:, or *** Update File: headers; updates may include *** Move to:. Prefix added lines with +, removed lines with -, and context with a space.";
+    apply_patch_tool_with_options(FsToolOptions::workspace_only())
+}
+
+/// Create the opt-in patch tool with a custom [`FsToolOptions`] path scope.
+pub fn apply_patch_tool_with_options(options: FsToolOptions) -> FunctionTool {
+    let description = match options.scope {
+        PathScope::WorkspaceOnly => {
+            "Apply a freeform patch between *** Begin Patch and *** End Patch. Use *** Add File:, *** Delete File:, or *** Update File: headers; updates may include *** Move to:. Prefix added lines with +, removed lines with -, and context with a space."
+        }
+        PathScope::AllowedRoots(_) | PathScope::Unrestricted => {
+            "Apply a freeform patch between *** Begin Patch and *** End Patch (relative to cwd or absolute paths). Use *** Add File:, *** Delete File:, or *** Update File: headers; updates may include *** Move to:. Prefix added lines with +, removed lines with -, and context with a space."
+        }
+    };
     create_tool(
         "apply_patch",
         description,
         json!({"type":"object","properties":{"input":{"type":"string","minLength":1}},"required":["input"]}),
-        |req: Input, ctx| async move {
-            let (Input::Object { input } | Input::Text(input)) = req;
-            if input.is_empty() { return Err(ToolError::new("Expected a non-empty patch")); }
-            let token = ctx.cancellation_token.child_token();
-            let _guard = token.clone().drop_guard();
-            let outcome = tokio::task::spawn_blocking(move || {
-                execute(ctx.cwd.as_deref().unwrap_or(Path::new(".")), &input, &token)
-            }).await.map_err(|e| ToolError::new(e.to_string()))?;
-            Ok::<_,ToolError>(match outcome {
-                Ok(result) => json!({"query":"apply_patch","result":result,"success":true}),
-                Err(e) => json!({"query":"apply_patch","result":"","error":format!("apply_patch failed: {e}"),"success":false}),
-            })
+        move |req: Input, ctx| {
+            let options = options.clone();
+            async move {
+                let (Input::Object { input } | Input::Text(input)) = req;
+                if input.is_empty() { return Err(ToolError::new("Expected a non-empty patch")); }
+                let token = ctx.cancellation_token.child_token();
+                let _guard = token.clone().drop_guard();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    execute_with_options(
+                        ctx.cwd.as_deref().unwrap_or(Path::new(".")),
+                        &input,
+                        &token,
+                        &options,
+                    )
+                }).await.map_err(|e| ToolError::new(e.to_string()))?;
+                Ok::<_,ToolError>(match outcome {
+                    Ok(result) => json!({"query":"apply_patch","result":result,"success":true}),
+                    Err(e) => json!({"query":"apply_patch","result":"","error":format!("apply_patch failed: {e}"),"success":false}),
+                })
+            }
         },
     )
     .timeout(std::time::Duration::from_secs(30))
@@ -52,7 +72,17 @@ enum Change {
     Move(PathBuf, PathBuf, String),
 }
 
+#[cfg(test)]
 fn execute(cwd: &Path, input: &str, token: &CancellationToken) -> Result<String, ToolError> {
+    execute_with_options(cwd, input, token, &FsToolOptions::workspace_only())
+}
+
+fn execute_with_options(
+    cwd: &Path,
+    input: &str,
+    token: &CancellationToken,
+    options: &FsToolOptions,
+) -> Result<String, ToolError> {
     let _lock = super::edit_fs::lock()?;
     let check = || {
         if token.is_cancelled() {
@@ -64,7 +94,7 @@ fn execute(cwd: &Path, input: &str, token: &CancellationToken) -> Result<String,
     check()?;
     let mut paths = HashSet::new();
     let mut reserve = |name: &str| -> Result<PathBuf, ToolError> {
-        let path = resolve(cwd, name)?;
+        let path = resolve_with_options(cwd, name, options)?;
         if !paths.insert(path.clone()) {
             return Err(format!("Conflicting patch paths: {name}").into());
         }

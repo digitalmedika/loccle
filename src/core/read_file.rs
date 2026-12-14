@@ -1,4 +1,6 @@
-//! Opt-in local filesystem reader. Local paths must resolve inside the agent cwd.
+//! Opt-in local filesystem reader. By default, local paths must resolve inside the agent cwd;
+//! use [`read_files_tool_with_options`] to configure a broader [`FsToolOptions`] scope.
+use super::edit_fs::{FsToolOptions, PathScope};
 use crate::{AgentToolContext, FunctionTool, ToolError, create_tool};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,12 +33,30 @@ struct Request {
 /// Create Cline's batched `read_files` tool. Relative paths use the tool context's cwd.
 /// Absolute paths and symlinks are accepted only when their resolved target is inside the cwd.
 pub fn read_files_tool() -> FunctionTool {
+    read_files_tool_with_options(FsToolOptions::workspace_only())
+}
+
+/// Create the batched `read_files` tool with a custom [`FsToolOptions`] path scope.
+pub fn read_files_tool_with_options(options: FsToolOptions) -> FunctionTool {
     let bound = json!({"type":["integer","null"],"minimum":1});
     let schema = json!({"type":"object","required":["files"],"properties":{"files":{"type":"array","maxItems":BATCH_LIMIT,"items":{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"start_line":bound,"end_line":bound}}}}});
-    create_tool("read_files", "Read workspace text or supported image files. Supply inclusive one-based line bounds on the same entry as its path. Text output is limited to 2000 lines and approximately 48000 characters per file.", schema, |batch: Batch,ctx| async move {
-        let token = ctx.cancellation_token.child_token();
-        let _guard = token.clone().drop_guard();
-        tokio::task::spawn_blocking(move || run_batch(batch,ctx,token)).await.map_err(|e|ToolError::new(e.to_string()))?
+    let description = match options.scope {
+        PathScope::WorkspaceOnly => {
+            "Read workspace text or supported image files. Supply inclusive one-based line bounds on the same entry as its path. Text output is limited to 2000 lines and approximately 48000 characters per file."
+        }
+        PathScope::AllowedRoots(_) | PathScope::Unrestricted => {
+            "Read local text or supported image files (relative to cwd or absolute paths). Supply inclusive one-based line bounds on the same entry as its path. Text output is limited to 2000 lines and approximately 48000 characters per file."
+        }
+    };
+    create_tool("read_files", description, schema, move |batch: Batch, ctx| {
+        let options = options.clone();
+        async move {
+            let token = ctx.cancellation_token.child_token();
+            let _guard = token.clone().drop_guard();
+            tokio::task::spawn_blocking(move || run_batch(batch, ctx, token, &options))
+                .await
+                .map_err(|e| ToolError::new(e.to_string()))?
+        }
     }).timeout(Duration::from_secs(20)).max_retries(1)
 }
 
@@ -44,6 +64,7 @@ fn run_batch(
     batch: Batch,
     mut ctx: AgentToolContext,
     token: CancellationToken,
+    options: &FsToolOptions,
 ) -> Result<Vec<Value>, ToolError> {
     ctx.cancellation_token = token;
     if batch.files.len() > BATCH_LIMIT {
@@ -70,7 +91,8 @@ fn run_batch(
         } else if req.end_line.is_some_and(|end| end < start) {
             Err("Invalid file range: start_line must be less than or equal to end_line".into())
         } else {
-            read(&req, &ctx, &root, remaining).map_err(|e| format!("Error reading file: {e}"))
+            read(&req, &ctx, &root, remaining, options)
+                .map_err(|e| format!("Error reading file: {e}"))
         };
         check(&ctx.cancellation_token)?;
         let result = result.and_then(|value| {
@@ -132,12 +154,13 @@ fn read(
     ctx: &AgentToolContext,
     root: &Path,
     remaining: usize,
+    options: &FsToolOptions,
 ) -> Result<Value, ToolError> {
     if req.path.starts_with("cline://") {
         return Err("Cache not found. Make a new tool call for the latest result again if needed. DO NOT repeat side-effecting actions to recover output.".into());
     }
     let path = resolve(root.join(&req.path)).canonicalize()?;
-    if !path.starts_with(root) {
+    if !options.allows_canonical_read(root, &path) {
         return Err("Path is outside the workspace".into());
     }
     if !fs::metadata(&path)?.is_file() {

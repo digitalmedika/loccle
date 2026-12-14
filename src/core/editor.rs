@@ -1,5 +1,5 @@
-//! Workspace-scoped create, replace and insert operations.
-use super::edit_fs::{read_text, resolve, write_text};
+//! Create, replace and insert operations on text files.
+use super::edit_fs::{FsToolOptions, PathScope, read_text, resolve_with_options, write_text};
 use crate::{FunctionTool, ToolError, ToolExecutionMode, create_tool};
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
@@ -31,12 +31,28 @@ fn line_number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error>
 
 /// Create an opt-in editor for precise edits within the tool context's cwd.
 pub fn editor_tool() -> FunctionTool {
-    create_tool("editor", "Create a missing file with new_text, replace exactly one occurrence of old_text, or insert before a one-based insert_line (line count + 1 appends). Limit each text argument to 6000 characters.",json!({"type":"object","properties":{"path":{"type":"string","minLength":1},"new_text":{"type":"string"},"old_text":{"type":"string"},"insert_line":{"type":"integer"}},"required":["path","new_text"]}),|input:Input,ctx| async move {
-        let query=format!("{}:{}",if input.insert_line.is_some(){"insert"}else{"edit"}, input.path);
-        if let Some(error)=size_error(&input){return Ok(json!({"query":query,"result":"","success":false,"error":error}));}
-        let token=ctx.cancellation_token.child_token(); let _guard=token.clone().drop_guard();
-        let result=tokio::task::spawn_blocking(move || execute(ctx.cwd.as_deref().unwrap_or(Path::new(".")),input,&token)).await.map_err(|e|ToolError::new(e.to_string()))?;
-        Ok::<_,ToolError>(match result { Ok(result)=>json!({"query":query,"result":result,"success":true}),Err(e)=>json!({"query":query,"result":"","error":format!("Editor operation failed: {e}"),"success":false}) })
+    editor_tool_with_options(FsToolOptions::workspace_only())
+}
+
+/// Create an opt-in editor with a custom [`FsToolOptions`] path scope.
+pub fn editor_tool_with_options(options: FsToolOptions) -> FunctionTool {
+    let description = match options.scope {
+        PathScope::WorkspaceOnly => {
+            "Create a missing file with new_text, replace exactly one occurrence of old_text, or insert before a one-based insert_line (line count + 1 appends). Limit each text argument to 6000 characters."
+        }
+        PathScope::AllowedRoots(_) | PathScope::Unrestricted => {
+            "Create a missing file with new_text, replace exactly one occurrence of old_text, or insert before a one-based insert_line (line count + 1 appends). Supports paths relative to cwd or absolute paths. Limit each text argument to 6000 characters."
+        }
+    };
+    create_tool("editor", description, json!({"type":"object","properties":{"path":{"type":"string","minLength":1},"new_text":{"type":"string"},"old_text":{"type":"string"},"insert_line":{"type":"integer"}},"required":["path","new_text"]}), move |input:Input,ctx| {
+        let options = options.clone();
+        async move {
+            let query=format!("{}:{}",if input.insert_line.is_some(){"insert"}else{"edit"}, input.path);
+            if let Some(error)=size_error(&input){return Ok(json!({"query":query,"result":"","success":false,"error":error}));}
+            let token=ctx.cancellation_token.child_token(); let _guard=token.clone().drop_guard();
+            let result=tokio::task::spawn_blocking(move || execute_with_options(ctx.cwd.as_deref().unwrap_or(Path::new(".")),input,&token,&options)).await.map_err(|e|ToolError::new(e.to_string()))?;
+            Ok::<_,ToolError>(match result { Ok(result)=>json!({"query":query,"result":result,"success":true}),Err(e)=>json!({"query":query,"result":"","error":format!("Editor operation failed: {e}"),"success":false}) })
+        }
     }).timeout(Duration::from_secs(30)).execution_mode(ToolExecutionMode::Sequential).retryable(false).max_retries(0)
 }
 fn size_error(input: &Input) -> Option<String> {
@@ -53,7 +69,16 @@ fn size_error(input: &Input) -> Option<String> {
     }
     None
 }
+#[cfg(test)]
 fn execute(cwd: &Path, input: Input, token: &CancellationToken) -> Result<String, ToolError> {
+    execute_with_options(cwd, input, token, &FsToolOptions::workspace_only())
+}
+fn execute_with_options(
+    cwd: &Path,
+    input: Input,
+    token: &CancellationToken,
+    options: &FsToolOptions,
+) -> Result<String, ToolError> {
     let _lock = super::edit_fs::lock()?;
     let check = || {
         if token.is_cancelled() {
@@ -63,7 +88,7 @@ fn execute(cwd: &Path, input: Input, token: &CancellationToken) -> Result<String
         }
     };
     check()?;
-    let path = resolve(cwd, &input.path)?;
+    let path = resolve_with_options(cwd, &input.path, options)?;
     let name = path.display();
     if input.insert_line.is_none() && !path.try_exists()? {
         let text = if cfg!(windows) && !input.new_text.contains('\r') {

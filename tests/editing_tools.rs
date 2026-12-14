@@ -6,7 +6,10 @@ use serde_json::{Value, json};
 use loccle::{
     Agent, AgentConfig, AgentMessagePart, AgentModel, AgentModelEvent, AgentModelFinishReason,
     AgentModelRequest, AgentRunStatus,
-    core::{apply_patch_tool, editor_tool},
+    core::{
+        FsToolOptions, apply_patch_tool, apply_patch_tool_with_options, editor_tool,
+        editor_tool_with_options, read_files_tool_with_options,
+    },
 };
 use std::sync::Arc;
 
@@ -94,4 +97,78 @@ async fn editing_interfaces_use_workspace_and_return_cline_results() {
             "hello"
         );
     }
+}
+
+#[tokio::test]
+async fn unrestricted_fs_options_allow_read_and_edit_outside_cwd() {
+    let parent = tempfile::tempdir().unwrap();
+    let workspace = parent.path().join("workspace");
+    let external = parent.path().join("external");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&external).unwrap();
+
+    let patch_target = external.join("patched.txt");
+    std::fs::write(&patch_target, "before\n").unwrap();
+
+    // 1. apply_patch edits an external file via absolute path
+    let patch_input = json!({
+        "input": format!(
+            "*** Begin Patch\n*** Update File: {}\n@@\n-before\n+after\n*** End Patch",
+            patch_target.display()
+        )
+    });
+    let mut agent = Agent::new(AgentConfig {
+        cwd: Some(workspace.clone()),
+        model: Some(Arc::new(EditCall("apply_patch", patch_input))),
+        tools: vec![apply_patch_tool_with_options(FsToolOptions::unrestricted()).arced()],
+        ..Default::default()
+    })
+    .unwrap();
+    let run = agent.run("Update external file").await;
+    assert_eq!(run.status, AgentRunStatus::Completed);
+    assert_eq!(std::fs::read_to_string(&patch_target).unwrap(), "after\n");
+
+    // 2. editor creates a new file outside cwd via relative `..` path
+    let editor_input = json!({"path": "../external/created.txt", "new_text": "hello outside\n"});
+    let mut agent = Agent::new(AgentConfig {
+        cwd: Some(workspace.clone()),
+        model: Some(Arc::new(EditCall("editor", editor_input))),
+        tools: vec![editor_tool_with_options(FsToolOptions::unrestricted()).arced()],
+        ..Default::default()
+    })
+    .unwrap();
+    let run = agent.run("Create external file").await;
+    assert_eq!(run.status, AgentRunStatus::Completed);
+    assert_eq!(
+        std::fs::read_to_string(external.join("created.txt")).unwrap(),
+        "hello outside\n"
+    );
+
+    // 3. read_files reads external file outside cwd
+    let read_input = json!({"files": [{"path": patch_target.to_str().unwrap()}]});
+    let mut agent = Agent::new(AgentConfig {
+        cwd: Some(workspace),
+        model: Some(Arc::new(EditCall("read_files", read_input))),
+        tools: vec![read_files_tool_with_options(FsToolOptions::unrestricted()).arced()],
+        ..Default::default()
+    })
+    .unwrap();
+    let run = agent.run("Read external file").await;
+    assert_eq!(run.status, AgentRunStatus::Completed);
+    let result = run
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|p| match p {
+            AgentMessagePart::ToolResult(r) => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(result.output[0]["success"], true, "{}", result.output);
+    assert!(
+        result.output[0]["result"]
+            .as_str()
+            .unwrap()
+            .contains("1 | after")
+    );
 }
